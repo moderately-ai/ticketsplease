@@ -17,6 +17,14 @@ tkt guard <branch> --format json  # exit 6 iff a branch's actual diff escapes it
 
 `init` / `create` / `set` / `link` / `show` / `list` / `ready` / `next` / `lint` / `delete` / `rename` are the convenience surface around those two; `list --where` filters with boolean expressions and `view` saves them as named views; `rollup` aggregates an initiative (counts, % done, ready frontier, blocked set) and `graph` / `path` export the dependency DAG (Graphviz DOT, critical path); `tracks --max-overlap` / `lanes` tune how parallel you go (tolerate benign overlap, or sequence conflicts onto per-worker lanes instead of idling); `claim` / `release` / `claims` / `next --claim` provide race-safe pull-based dispatch; `status --all-branches`, `reconcile`, `watch`, `comment`, and `events --watch` give an orchestrator a live view of — and an append-only, conflict-free annotation channel for — workers running on their own branches (`reconcile` flags where the board has drifted from the actual branches/worktrees); and `run` executes named **recipes** — typed, parameterized procedures over these same commands (e.g. `run supersede --arg id=X --arg with=A,B` re-points X's dependents onto A,B and closes X), defined in `[recipe.<name>]` or `.ticketsplease/recipes/` and invoked explicitly (not a `[workflow]` state machine, and no event triggers). New to the model? `tkt guide` prints it in one screen, and `tkt doctor` verifies setup.
 
+## Ranked backlogs and work history
+
+An optional [work graph](crates/ticketsplease-cli/skill/references/work-graph.md) adds independent ranked queues, project-defined ticket kinds and typed fields, live or revision-pinned links, reverse lookup and execution trees. The reference includes a complete configuration and CLI examples. Existing boards keep their priority ordering. A backlog can be visible but excluded from dispatch, and linked engineering work can be rolled up without changing a product ticket's status.
+
+Use `tkt impact --since <commit>` to find work that cites changed sources, and `tkt reconcile --since <commit>` to find code changes without execution receipts. `rollup` distinguishes parked tickets from unmet prerequisites. `guard --require-coverage` additionally rejects paths that no scope maps.
+
+**Concurrency:** live leases coordinate linked worktrees of one Git clone. Don't mix CLI versions during a dispatch. Independent clones don't share a lock. A claim returns a `lease_id`; use `--if-lease` on automated status updates and releases. See [parallel work](crates/ticketsplease-cli/skill/references/parallel-workflow.md) for handoff and recovery.
+
 ## Install
 
 **From source (works today):**

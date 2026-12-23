@@ -327,6 +327,13 @@ pub fn spec_hash(ticket: &Ticket) -> String {
         h.update(w.reason.as_bytes());
         h.update(b"\0");
     }
+    if ticket.work != crate::work::Work::default() {
+        feed(
+            &mut h,
+            b"tkt:",
+            &serde_json::to_string(&ticket.work).expect("serializable work metadata"),
+        );
+    }
     h.update(b"b:");
     h.update(ticket.body().as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()

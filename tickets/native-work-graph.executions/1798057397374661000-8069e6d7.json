@@ -1,0 +1,14 @@
+{
+  "id": "1798057397374661000-8069e6d7",
+  "started_at": 1798057397,
+  "lease_id": null,
+  "request": {
+    "actor": "pi",
+    "assignment": "Verify integrated work graph and compatibility of opt-in configuration",
+    "parent": null,
+    "model": null,
+    "harness": "pi"
+  },
+  "finished_at": null,
+  "result": null
+}

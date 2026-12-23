@@ -257,6 +257,8 @@ pub struct Ticket {
     pub assignee: Option<String>,
     /// Claim lease expiry (epoch seconds), if claimed.
     pub lease_expires_at: Option<u64>,
+    /// Fences stale holders across linked Git checkouts.
+    pub lease_id: Option<String>,
     /// The status the ticket held before it was claimed, so `release` can restore it
     /// instead of unconditionally landing in the default state. Present only while claimed.
     pub claimed_from: Option<String>,
@@ -267,7 +269,9 @@ pub struct Ticket {
     pub closed_note: Option<String>,
     /// Declared watches (`on` / `of` / `reason`). Missing key means none; `watch: []` is opt-out.
     pub watch: Vec<Watch>,
-    doc: Document,
+    pub work: crate::work::Work,
+    pub(crate) dispatch_enabled: bool,
+    pub(crate) doc: Document,
     /// The file this ticket was loaded from, if any. `save` writes back here so a
     /// ticket whose frontmatter `id` has drifted from its filename updates in place
     /// rather than spawning a fresh `<id>.md` (which would orphan the original and
@@ -314,11 +318,14 @@ impl Ticket {
             assignee: optional_string(y, "assignee"),
             lease_expires_at: optional_string(y, "lease_expires_at").and_then(|s| s.parse().ok()),
             claimed_from: optional_string(y, "claimed_from"),
+            lease_id: optional_string(y, "lease_id"),
             closed_reason: optional_string(y, "closed_reason")
                 .map(|s| s.parse())
                 .transpose()?,
             closed_note: optional_string(y, "closed_note"),
             watch: watch_list(y)?,
+            work: crate::work::Work::parse(&y["tkt"])?,
+            dispatch_enabled: true,
             doc,
             source_path: None,
         })
@@ -388,7 +395,7 @@ impl Ticket {
     /// Whether this ticket is eligible for dispatch (its state's category is `dispatchable`).
     #[must_use]
     pub fn is_dispatchable(&self) -> bool {
-        self.class.is_dispatchable()
+        self.dispatch_enabled && self.class.is_dispatchable()
     }
 
     /// Whether this ticket is actively open (occupies its scopes for the guard).
@@ -585,6 +592,14 @@ impl Ticket {
             self.claimed_from = Some(self.status.clone());
         }
         self.set_status(&open, registry)?;
+        if self.assignee.as_deref() != Some(assignee)
+            || self.lease_id.is_none()
+            || !self.lease_live(crate::ids::now_secs())
+        {
+            let id = crate::ids::new_id();
+            self.doc.set_scalar("lease_id", &id)?;
+            self.lease_id = Some(id);
+        }
         self.doc.set_scalar("assignee", assignee)?;
         // Write the lease as a bare integer so frontmatter matches the JSON type.
         self.doc
@@ -614,6 +629,8 @@ impl Ticket {
     /// status. Used when a ticket reaches a terminal status — completion ends the
     /// claim, but must keep the `done` status rather than reverting to `ready`.
     pub fn clear_lease(&mut self) {
+        self.doc.remove_key("lease_id");
+        self.lease_id = None;
         self.doc.remove_key("assignee");
         self.doc.remove_key("lease_expires_at");
         self.doc.remove_key("claimed_from");

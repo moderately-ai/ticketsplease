@@ -61,6 +61,8 @@ pub struct Config {
     /// Guard behaviour: whether a declared-area overlap with an open sibling gates.
     #[serde(default)]
     pub guard: Guard,
+    #[serde(flatten)]
+    pub graph: crate::work::Schema,
     /// Scheduler behaviour: opt-in costs beyond declared scopes.
     #[serde(default)]
     pub scheduler: Scheduler,
@@ -217,6 +219,9 @@ pub struct Guard {
     /// (or pass `--strict` per-invocation) to restore hard-fail-on-overlap.
     #[serde(default)]
     pub gate_collisions: bool,
+    /// Reject changed paths unmatched by any scope, independently of collisions.
+    #[serde(default)]
+    pub require_coverage: bool,
 }
 
 /// Scheduler configuration (`[scheduler]`).
@@ -465,6 +470,7 @@ impl Default for Config {
             defaults: Defaults::default(),
             workflow: Workflow::default(),
             guard: Guard::default(),
+            graph: Default::default(),
             scheduler: Scheduler::default(),
             maintenance: Maintenance::default(),
             output: Output::default(),
@@ -493,7 +499,10 @@ impl Config {
 
     /// Parse config from raw TOML text (e.g. the blob committed on a git ref).
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|e| Error::Invalid(format!("invalid {CONFIG_FILE}: {e}")))
+        let cfg: Self = toml::from_str(text)
+            .map_err(|e| Error::Invalid(format!("invalid {CONFIG_FILE}: {e}")))?;
+        cfg.graph.validate(&cfg)?;
+        Ok(cfg)
     }
 
     /// Absolute path to the tickets directory.

@@ -61,6 +61,17 @@ pub enum Command {
     Reopen(ReopenArgs),
     /// Add or remove a dependency link between tickets.
     Link(LinkArgs),
+    /// Move one ticket within its ranked backlog.
+    Rank(crate::work::RankArgs),
+    /// Record or inspect portable, hierarchical work attempts.
+    Execution(crate::execution::ExecutionArgs),
+    /// Find inbound named links to a ticket, file or record, optionally transitively.
+    Refs(crate::work::RefsArgs),
+    /// Trace tickets affected by changed sources, including indirect references.
+    Impact {
+        #[arg(long)]
+        since: String,
+    },
     /// Show a single ticket and its source-aware comment thread.
     Show(ShowArgs),
     /// List tickets.
@@ -162,6 +173,8 @@ pub struct InitArgs {
     tkt create --title \"Add auth\" --scope api --priority p1\n  \
     tkt create --from backlog.json   # batch from a JSON array; - reads stdin")]
 pub struct CreateArgs {
+    #[command(flatten)]
+    pub work: crate::work::WorkArgs,
     /// Ticket title (single create). Mutually exclusive with --from.
     #[arg(long)]
     pub title: Option<String>,
@@ -244,6 +257,14 @@ pub struct CreateArgs {
     ticket at once (--title and body edits are single-target only and rejected in bulk)."
 )]
 pub struct SetArgs {
+    /// Only mutate a single ticket if this lease generation is still live.
+    #[arg(long, requires = "id")]
+    pub if_lease: Option<String>,
+    #[command(flatten)]
+    pub work: crate::work::WorkArgs,
+    /// Remove a declared custom field.
+    #[arg(long)]
+    pub remove_field: Vec<String>,
     /// Ticket id (single-ticket edit). Omit when using --where/--view for a bulk edit.
     pub id: Option<String>,
     /// Bulk edit: apply the mutations to every ticket matching this `--where`
@@ -357,6 +378,9 @@ pub struct SetArgs {
 /// `close` arguments.
 #[derive(Args)]
 pub struct CloseArgs {
+    /// Reject a stale completion from a previous assignment.
+    #[arg(long)]
+    pub if_lease: Option<String>,
     /// Ticket id to close.
     pub id: String,
     /// Why it is being closed: duplicate | wontdo | obsolete | superseded | cancelled.
@@ -391,8 +415,17 @@ pub struct ReopenArgs {
 
 /// `link` arguments.
 #[derive(Args)]
-#[command(group = ArgGroup::new("link_target").required(true).multiple(false).args(["depends_on", "related"]))]
+#[command(group = ArgGroup::new("link_target").required(true).multiple(false).args(["depends_on", "related", "relation"]))]
 pub struct LinkArgs {
+    /// Project-defined relationship name (does not affect scheduling).
+    #[arg(long, requires = "target")]
+    pub relation: Option<String>,
+    /// Target id, repository-relative path or opaque record key.
+    #[arg(long, requires = "relation")]
+    pub target: Option<String>,
+    /// Pin this target to a Git revision (or an opaque record version).
+    #[arg(long, requires = "relation")]
+    pub revision: Option<String>,
     /// Ticket that gains (or loses) a link.
     pub id: String,
     /// Add/remove a hard dependency (blocks scheduling; cycle-checked).
@@ -429,6 +462,8 @@ pub struct ShowArgs {
     e.g. --where 'tag:dialect AND NOT status:done'\n  \
          --where '(priority:p0 OR priority:p1) AND scope:core'")]
 pub struct ListArgs {
+    #[arg(long)]
+    pub backlog: Option<String>,
     /// Filter by status.
     #[arg(long)]
     pub status: Option<String>,
@@ -477,6 +512,17 @@ pub enum ViewCommand {
 /// `rollup` arguments. With no selector, rolls up the whole board.
 #[derive(Args)]
 pub struct RollupArgs {
+    /// Select tickets referencing this target (not the target itself).
+    #[arg(long = "for")]
+    pub target: Option<String>,
+    /// Restrict the first hop to this relation.
+    #[arg(long, requires = "target")]
+    pub relation: Option<String>,
+    /// Follow incoming edges across tickets, counting each ticket once.
+    #[arg(long, requires = "target")]
+    pub recursive: bool,
+    #[arg(long)]
+    pub backlog: Option<String>,
     /// Restrict to tickets carrying this tag (the usual initiative key).
     #[arg(long)]
     pub tag: Option<String>,
@@ -650,6 +696,8 @@ pub struct EventsArgs {
 /// `next` arguments.
 #[derive(Args)]
 pub struct NextArgs {
+    #[arg(long)]
+    pub backlog: Option<String>,
     /// Return up to N picks (scope-disjoint by default).
     #[arg(long, default_value_t = 1)]
     pub parallel: usize,
@@ -745,6 +793,9 @@ pub struct AckArgs {
 /// `release` arguments.
 #[derive(Args)]
 pub struct ReleaseArgs {
+    /// Require the live lease generation returned by claim.
+    #[arg(long)]
+    pub if_lease: Option<String>,
     /// Ticket id to release.
     pub id: String,
     /// Identity releasing the claim; only the holder may release without --force.
@@ -774,6 +825,9 @@ pub struct RenameArgs {
 /// `reconcile` arguments.
 #[derive(Args)]
 pub struct ReconcileArgs {
+    /// Also identify non-merge commits since BASE without an execution receipt.
+    #[arg(long)]
+    pub since: Option<String>,
     /// Branch namespace that marks per-ticket work branches (id = branch minus this).
     #[arg(long, default_value = "tkt/")]
     pub prefix: String,
@@ -834,6 +888,9 @@ pub struct GuardArgs {
     /// Show which changed files hit each affected, under-declared, and colliding scope.
     #[arg(long)]
     pub explain: bool,
+    /// Fail if any changed path lacks a scope mapping, even if ticket paths allow it.
+    #[arg(long)]
+    pub require_coverage: bool,
 }
 
 /// `self-update` arguments.
@@ -855,7 +912,13 @@ macro_rules! empty_args {
     };
 }
 
-empty_args!(ReadyArgs, LintArgs,);
+empty_args!(LintArgs,);
+#[derive(Args)]
+pub struct ReadyArgs {
+    /// Select a ranked backlog, retaining full-board dependencies and claims.
+    #[arg(long)]
+    pub backlog: Option<String>,
+}
 
 /// `migrate` arguments.
 #[derive(Args)]
@@ -875,6 +938,8 @@ pub struct MigrateArgs {
 /// `tracks` arguments.
 #[derive(Args)]
 pub struct TracksArgs {
+    #[arg(long)]
+    pub backlog: Option<String>,
     /// Cap each batch to at most N tickets, splitting larger batches — so an
     /// orchestrator with N workers gets worker-sized fronts.
     #[arg(long)]
@@ -908,6 +973,8 @@ pub struct TracksArgs {
 /// `lanes` arguments.
 #[derive(Args)]
 pub struct LanesArgs {
+    #[arg(long)]
+    pub backlog: Option<String>,
     /// Number of worker lanes (default: the recommended additional width).
     #[arg(long)]
     pub parallel: Option<usize>,
@@ -1087,6 +1154,22 @@ pub fn run(cli: Cli) -> Result<()> {
         comments: cli.comments,
         comment_source: cli.comment_source,
     };
+    let _writer = match &cli.command {
+        Command::Execution(_)
+        | Command::Rank(_)
+        | Command::Create(_)
+        | Command::Set(_)
+        | Command::Link(_)
+        | Command::Close(_)
+        | Command::Reopen(_)
+        | Command::Claim(_)
+        | Command::Release(_)
+        | Command::Rename(_)
+        | Command::Delete(_)
+        | Command::Migrate(_)
+        | Command::Next(NextArgs { claim: true, .. }) => ticketsplease_core::lease::writer(repo)?,
+        _ => None,
+    };
     match &cli.command {
         Command::Init(a) => commands::init(repo, fmt, a),
         Command::Create(a) => commands::create(repo, fmt, a),
@@ -1094,6 +1177,10 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Close(a) => commands::close(repo, fmt, a),
         Command::Reopen(a) => commands::reopen(repo, fmt, a),
         Command::Link(a) => commands::link(repo, fmt, a),
+        Command::Rank(a) => crate::work::rank(repo, fmt, a),
+        Command::Execution(a) => crate::execution::run(repo, fmt, a),
+        Command::Refs(a) => crate::work::refs(repo, fmt, a),
+        Command::Impact { since } => crate::work::impact(repo, fmt, since),
         Command::Show(a) => commands::show(repo, fmt, output, a),
         Command::List(a) => commands::list(repo, fmt, output, a),
         Command::View(a) => match &a.command {
@@ -1114,7 +1201,7 @@ pub fn run(cli: Cli) -> Result<()> {
         },
         Command::Events(a) => commands::events(repo, fmt, a),
         Command::Lint(_) => commands::lint(repo, fmt),
-        Command::Ready(_) => commands::ready(repo, fmt, output),
+        Command::Ready(a) => commands::ready(repo, fmt, output, a),
         Command::Tracks(a) => commands::tracks(repo, fmt, output, a),
         Command::Lanes(a) => commands::lanes(repo, fmt, output, a),
         Command::Next(a) => commands::next(repo, fmt, output, a),

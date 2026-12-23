@@ -9,6 +9,8 @@ Global flags (accepted by every command):
 
 Exit codes are the contract — see the table in `SKILL.md` (`0` ok · `2` usage · `3` invalid · `4` not found · `5` cycle · `6` conflict · `7` timeout).
 
+For `rank`, `refs`, `impact`, `execution`, `reconcile --since`, `--backlog`, typed fields, named links and coverage enforcement, read [the work graph reference](work-graph.md). `show` JSON includes the Markdown `body`. Claim results include `lease_id`; pass it to `set`, `close` or `release` as `--if-lease ID` for callbacks that must still own a live assignment.
+
 ## Contents
 
 `init` · `create` · `set` · `close` / `reopen` · `link` · `show` / `list` · `view` · `rollup` · `graph` / `path` · `status` · `reconcile` · `watch` · `comment add` / `list` · `events` · `ready` · `tracks` · `lanes` · `next` · `why` · `run` · `claim` / `release` · `ack` · `guard` · `delete` / `rename` · `doctor` / `guide` · `states` · `lint` · `skill install` / `sync` / `self-update` · `maintenance advisories` (each is a `##` section below; the conventions that follow apply to all).
@@ -47,7 +49,7 @@ Writes new tickets. Without `--id`, the id is a slug of the title and the create
 
 `--template <name>` scaffolds the body from `.ticketsplease/templates/<name>.md` (seeded by `init`; add your own), substituting `{{title}}` and `{{id}}`. An explicit `--body` wins over `--template`; an unknown template is exit 4.
 
-`--from` batch-creates from a **JSON array** of specs or a **TOML `[[ticket]]`** document (format chosen by `.json`/`.toml` extension; `-` reads stdin, defaulting to JSON unless the content starts with `[[`). Each spec is `{title, id?, status?, priority?, depends_on?, related?, scopes?, shared_scopes?, paths?, tags?, body?, template?, watch?}`. Unknown keys are **rejected** (a typo like `dependson` fails loudly). `watch` is `[{on, of, reason}, …]`; omit to inherit `[defaults].watch`, `[]` to opt out.
+`--from` batch-creates from a **JSON array** of specs or a **TOML `[[ticket]]`** document (format chosen by `.json`/`.toml` extension; `-` reads stdin, defaulting to JSON unless the content starts with `[[`). Each spec is `{title, id?, status?, priority?, depends_on?, related?, scopes?, shared_scopes?, paths?, tags?, body?, template?, watch?, kind?, backlog?, fields?, links?}`. Unknown keys are **rejected** (a typo like `dependson` fails loudly). `watch` is `[{on, of, reason}, …]`; omit to inherit `[defaults].watch`, `[]` to opt out.
 
 **Transactional batch pipeline.** A `--from` batch freezes **final ids** first (same suffix rules as single auto-id create), validates the full post-image board (board ∪ planned tickets), then applies every create in one journaled commit under `.ticketsplease/txn/`. On any failure the invocation leaves **no partial creates**. `--dry-run` runs the same plan + validate path and reports the **final** ids/outcomes the write would use (no disk). Re-running an identical successful batch is all `created: false`.
 
@@ -87,7 +89,7 @@ Bulk JSON: `{ "schema_version", "matched": N, "results": [ {id, changed: bool} ]
 
 ```
 ticketsplease close  <id> [--reason <duplicate|wontdo|obsolete|superseded|cancelled>] [--note <text>] [--dry-run]
-ticketsplease reopen <id> [--status <active-status>] [--dry-run]     # default --status todo
+ticketsplease reopen <id> [--status <active-status>] [--dry-run]     # specify a target for custom workflows
 ```
 `close` terminates a ticket **without** completing it — the terminal counterpart to `done`. Like `done` it is excluded from scheduling and drops any claim, **but it does not satisfy dependents**: a ticket that depends on a closed one is *orphaned* (listed by `rollup`, failed by `lint`, and refused by `claim` with a pointed message) so you re-point it, waive the dependency (`set --remove-dependency`), or close it too — it is never silently dispatched onto abandoned work. The optional `--reason` (a small fixed vocabulary) and `--note` are stored in frontmatter (`closed_reason`/`closed_note`) and echoed on the status event; query them with `list --where 'reason:duplicate'`.
 
@@ -100,7 +102,7 @@ JSON (both): `{ "schema_version", "id", "changed": bool, "dry_run": bool }`.
 ```
 ticketsplease link <id> (--depends-on <other> | --related <other>) [--remove] [--no-validate]
 ```
-Adds (or with `--remove`, removes) a link. `--depends-on` is a hard, cycle-checked **dependency** edge; `--related` is a soft, non-blocking cross-reference that never cycle-checks and does not gate `ready` (`tracks`/`next` honour it only when `[scheduler].related_weight` is positive). Exactly one of the two is required. A dangling target is **rejected** at write time (exit 3) unless `--no-validate` — consistent with `create`/`set` (`--no-validate` allows a forward reference, which `lint` then reports as `missing-dep`/`missing-related`). A dependency edge that closes a **cycle** is rejected regardless (exit 5). `--remove` never validates the target, so a link to a deleted ticket can be cleaned. A self-link is rejected (exit 3).
+Adds (or with `--remove`, removes) a link. `--depends-on` is a hard, cycle-checked **dependency** edge; `--related` is a soft, non-blocking cross-reference that never cycle-checks and does not gate `ready` (`tracks`/`next` honour it only when `[scheduler].related_weight` is positive). Choose one link type. For a named non-blocking relationship use `--relation NAME --target TARGET` instead. A dangling target is **rejected** at write time (exit 3) unless `--no-validate` — consistent with `create`/`set` (`--no-validate` allows a forward reference, which `lint` then reports as `missing-dep`/`missing-related`). A dependency edge that closes a **cycle** is rejected regardless (exit 5). `--remove` never validates the target, so a link to a deleted ticket can be cleaned. A self-link is rejected (exit 3).
 
 JSON: `{ "schema_version", "id", "depends_on"|"related", "removed", "changed" }`.
 
@@ -131,7 +133,7 @@ view JSON: `save` → `{ "schema_version", "name", "where", "replaced" }`; `list
 ```
 ticketsplease rollup [--tag <t>] [--where <expr>] [--view <name>] [--ignore-claims]
 ```
-Aggregates an initiative (a tag and/or filter; selectors AND together — no selector = the whole board): status & priority counts, percent done, the **ready frontier**, and the **blocked set**. Readiness is computed over the *full* board (so a prerequisite outside the selection still counts) and then intersected with the selection; `blocked` is the selected dispatchable-status tickets that have an unfinished dependency, each with the unmet ids. Use it to answer "where does this initiative stand and what's next in it" in one call.
+Aggregates an initiative (a tag and/or filter; selectors AND together — no selector = the whole board): status & priority counts, percent done, the **ready frontier**, and the **blocked set**. Readiness is computed over the *full* board (so a prerequisite outside the selection still counts) and then intersected with the selection; `blocked` lists dependency blockers. `parked` lists explicitly parked states and `incomplete` lists missing fields needed for claims. Use it to answer "where does this initiative stand and what's next in it" in one call.
 
 `ready` remains the raw dependency-ready list. `width` is the additional recommended capacity after live claims are considered; `claim_overlaps` explains candidates outside that recommendation and `stale_claims` is advisory. `--ignore-claims` keeps all ready candidates in the capacity calculation while preserving context.
 
@@ -168,7 +170,7 @@ ticketsplease reconcile [--prefix tkt/]
 ```
 Cross-checks each ticket's status against git reality — the `<prefix>*` work branches and `git worktree list` — and reports where the board has drifted (ticket status lives in markdown with no link to whether a branch/worktree actually exists). Findings:
 - `in-progress-no-branch` — a ticket in an open state with no work branch **and no live claim lease** (abandoned dispatch, or a manual `set --status`; **stale-busy**). A ticket freshly claimed but not yet branched holds a live lease, so it is treated as legitimately mid-dispatch and **suppressed** — until the lease expires (default 1h), when a genuinely abandoned dispatch resurfaces. This keeps `reconcile` clean during normal claim-then-branch orchestration.
-- `branch-without-active-ticket` — a `<prefix><id>` branch exists but the ticket is still todo/ready (untracked in-flight work; **stale-idle**).
+- `branch-without-active-ticket` — a `<prefix><id>` branch exists but the ticket is still dispatchable (untracked in-flight work; **stale-idle**).
 - `orphan-branch` — a `<prefix>*` branch with no matching ticket.
 
 Each finding carries `worktree: bool` (a worktree is checked out on that branch). **Exit 3** when any drift is found (so `reconcile && dispatch` gates), `0` when the board matches git. JSON: `{ "schema_version", "ok": bool, "findings": [ {id, issue, status, branch: bool, worktree: bool, detail} ] }`.
@@ -200,14 +202,14 @@ ticketsplease comment list <id> [--ref <branch>]
 ```
 ticketsplease events [--since <event-id>] [--ticket <id>] [--type <kind>] [--watch] [--interval 2] [--timeout <secs>]
 ```
-The cross-branch activity log: each event is a `refs/ticketsplease/events/<id>` ref pointing at a JSON blob in `.git`, visible across worktrees and a shared clone **immediately — no commit, no push** (but see cross-clone note in the parallel-workflow guide). `comment add`, `set --status`, `claim`, `release`, and `ack` emit events. The id is time-sortable; `--since <last-seen-id>` is a resumable cursor. `--ticket` (must exist) / `--type` (one of `comment`, `status`, `claim`, `release`, `ack`) are validated — a typo fails loudly rather than masking the stream. Requires a git repo (else a clean error, not silent empty). `--watch` blocks until a matching event appears, exiting **7** on `--timeout`. Human output shows relative timestamps. JSON: `{ "schema_version", "events": [ {id, ticket, kind, by, at, data} ] }`.
+The cross-branch activity log: each event is a `refs/ticketsplease/events/<id>` ref pointing at a JSON blob in `.git`, visible across worktrees and a shared clone **immediately — no commit, no push** (but see cross-clone note in the parallel-workflow guide). `comment add`, `set --status`, `claim`, `release`, and `ack` emit events. The id is time-sortable; `--since <last-seen-id>` is a resumable cursor. `--ticket` (must exist) / `--type` (one of `comment`, `status`, `claim`, `release`, `ack`, `rank`, `link`, `execution-start`, `execution-finish`) are validated — a typo fails loudly rather than masking the stream. Requires a git repo (else a clean error, not silent empty). `--watch` blocks until a matching event appears, exiting **7** on `--timeout`. Human output shows relative timestamps. JSON: `{ "schema_version", "events": [ {id, ticket, kind, by, at, data} ] }`.
 
 ## ready
 
 ```
 ticketsplease ready
 ```
-Dispatchable tickets (status todo/ready with every dependency done), ordered by `(priority, id)`. A dependency cycle is a hard error (exit 5).
+Dispatchable tickets with satisfied dependencies and required claim fields. Named backlogs use relative order, unranked tickets use `(priority, id)`. A dependency cycle is a hard error (exit 5).
 
 JSON: `{ "schema_version", "ready": [ {id,title,status,priority,scopes,paths,dependencies,tags} ] }`.
 
@@ -239,7 +241,7 @@ ticketsplease next [--parallel N] [--max-overlap K] [--related-weight N] [--runn
                    [--ignore-claims] [--assume-shared | --strict]
                    [--claim --as <worker> [--ttl <secs>]]
 ```
-The highest-scored recommended ticket(s). **Score** = `1000 × priority (p0=3..p3=0) + 10 × critical-path length + count of not-done tickets it unblocks`. Picks fill compatible work first, then overlaps within the budget, each annotated with `conflicts_with`. `--running <ids>` (alias `--avoid`) supplies explicit in-flight work; omit it to use live claims. `--ignore-claims` is mutually exclusive with `--running` and requests the unfiltered automatic view. Claim context remains visible either way. `--claim --as <worker>` atomically claims the first still-free pick. `--related-weight` overrides `[scheduler].related_weight`.
+For named queues, rank precedes the score. For other tickets, prefer the highest score. **Score** = `1000 × priority (p0=3..p3=0) + 10 × critical-path length + count of not-done tickets it unblocks`. Picks fill compatible work first, then overlaps within the budget, each annotated with `conflicts_with`. `--running <ids>` (alias `--avoid`) supplies explicit in-flight work; omit it to use live claims. `--ignore-claims` is mutually exclusive with `--running` and requests the unfiltered automatic view. Claim context remains visible either way. `--claim --as <worker>` atomically claims the first still-free pick. `--related-weight` overrides `[scheduler].related_weight`.
 
 JSON: `{ "schema_version", "picks", "overlap_cost", "width", "claim_overlaps", "stale_claims" }`, or with `--claim`: a claim payload (see below); an empty result retains context beside `"claimed": null`.
 
@@ -300,7 +302,7 @@ ticketsplease guard <branch> [--base <ref>] [--ticket <id>] [--strict | --warn-c
 ```
 Diffs the branch vs `--base` and makes two decoupled judgements, at **different severities**. An **under-declaration** (the branch touched a scope its ticket did not declare) is a **CONFLICT** — the file-authoritative, actionable signal — and fails with **exit 6**. A **declared-area overlap with an open sibling** is a **WARN** by default (reported, but **exit 0**): under parallel dispatch an overlap is the expected state, not a proven merge conflict, so it must not train agents to skim past the real signal. The verdict line is `CONFLICT | WARN | ok`. Requires a git repo (clean error otherwise).
 
-It reads the `[scopes]` contract (and the `[guard]` section) from `--config-ref` (default: the base), **not** the possibly stale/empty config on the checked-out branch — so an emptied branch config can't give a false all-clear or silently downgrade the guard. Sibling tickets' in-flight status is read from `<prefix>*` branch tips, so a collision fires in the branch-per-ticket flow even when the current checkout shows the sibling as `todo`.
+It reads the `[scopes]` contract (and the `[guard]` section) from `--config-ref` (default: the base), **not** the possibly stale/empty config on the checked-out branch — so an emptied branch config can't give a false all-clear or silently downgrade the guard. Sibling status comes from `<prefix>*` tips with a shared lease overlay. `--require-coverage` additionally rejects unmapped paths (`uncovered`, `coverage_failure` in JSON).
 
 **Under-declaration is file-authoritative** (the cargo reverse-dep expansion never drives it; a `shared_scopes` claim counts as declared). **Collisions** use the full affected set (path globs + `[external_scopes]` pins + cargo reverse-deps), each tagged `cause`: `direct` (real overlap), `transitive` (reverse-dep only — often lower-risk for additive work), or `shared` (both tickets claim the scope additively — reported but **non-gating**, like `--ignore-transitive` for transitive). `warnings` flags scope-map gaps (changed files no scope covers) and an empty `[scopes]`.
 
@@ -340,7 +342,7 @@ ticketsplease migrate [--dry-run]          # backfill managed frontmatter to the
 ticketsplease migrate --remap old=new      # move tickets stranded in a renamed/removed state
 ```
 `migrate` (no args) backfills any managed frontmatter keys a hand-authored or older ticket is missing, bringing the board to the current schema, and repairs a stale project skill link. `--dry-run` reports what *would* change — the tickets that would migrate and whether the skill link would be repaired (`dry_run: true`, `skill_relink_needed`) — and writes nothing. JSON: `{ "schema_version", "dry_run", "migrated": [ids], "remapped": [ids], "unchanged", "skill_relinked", "skill_relink_needed" }`.
-By default a repo uses the built-in states (`todo`, `ready`, `in-progress`, `blocked`, `review`, `done`, `closed`). Define `[workflow.states]` in `ticketsplease.toml` to declare your own: each state's **name** is free, but it must pin to one engine **category** — `dispatchable` (pickable), `open` (occupies its scopes for the guard, blocks conflicting parallel work), `parked` (held, like `blocked`), or `terminal` (finished). A terminal state's `satisfies_dependents` bit *is* the done-vs-closed distinction (`true` unblocks dependents; `false` orphans them). The engine reasons on the category, never the name, so custom states schedule/guard/roll-up correctly and renaming a state (same category) never breaks anything. `set`/`create`/`reopen`/`watch --until` validate the status against this registry (an undefined state is exit 3). `states` JSON: `{ states: [{name, category, terminal, satisfies_dependents}], default, primary_open, primary_dropped, custom }`. When a config change removes/renames a state that live tickets still occupy, `lint` flags them `unknown-state` and `migrate --remap old=new` (repeatable) rewrites them.
+Run `tkt states --format json` to see the actual state names, default and terminal roles. Custom terminal states satisfy dependents unless you explicitly set `satisfies_dependents = false`. Define `[workflow.states]` in `ticketsplease.toml` to declare your own: each state's **name** is free, but it must pin to one engine **category** — `dispatchable` (pickable), `open` (occupies its scopes for the guard, blocks conflicting parallel work), `parked` (held, like `blocked`), or `terminal` (finished). A terminal state's `satisfies_dependents` bit *is* the done-vs-closed distinction (`true` unblocks dependents; `false` orphans them). The engine reasons on the category, never the name, so custom states schedule/guard/roll-up correctly and renaming a state (same category) never breaks anything. `set`/`create`/`reopen`/`watch --until` validate the status against this registry (an undefined state is exit 3). `states` JSON: `{ states: [{name, category, terminal, satisfies_dependents}], default, primary_open, primary_dropped, custom }`. When a config change removes/renames a state that live tickets still occupy, `lint` flags them `unknown-state` and `migrate --remap old=new` (repeatable) rewrites them.
 
 **Enforced transitions (opt-in).** With `[workflow] enforce_transitions = true` and a `[workflow.transitions]` adjacency map (`from = [to, …]`), `set`/`close`/`reopen` reject any move that is not a listed edge (a `Conflict`, exit 6). Off by default (any-to-any) — the engine's invariants ride on categories, not edges, so add a graph only when you need a gate. Escape hatches: a `"*"` source (e.g. `"*" = ["closed"]` to close from anywhere) and `--force` on `set`/`close`/`reopen` (records `forced` on the event). `claim`/`release` are engine transitions, never gated. Bulk `set --where … --status X` advances the legal matches and reports each illegal one as `{id, changed: false, skipped: "illegal-transition"}` rather than aborting. `lint` flags `unknown-transition-state` (an edge naming an undefined state) and, under enforcement, `dead-end-nonterminal` (a non-terminal state with no way out).
 

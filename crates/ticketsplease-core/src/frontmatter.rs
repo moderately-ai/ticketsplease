@@ -318,6 +318,51 @@ impl Document {
         Ok(true)
     }
 
+    /// Replace only the managed mapping. JSON flow values keep arbitrary strings
+    /// (including dates, colons and booleans) unambiguous in YAML.
+    pub fn set_mapping(&mut self, key: &str, value: &serde_json::Value) -> Result<()> {
+        let ending = self.default_ending();
+        let lines: Vec<_> = self.fm.split_inclusive('\n').collect();
+        let start = lines
+            .iter()
+            .position(|l| is_key_line(l, key))
+            .unwrap_or(lines.len());
+        let mut end = start;
+        if start < lines.len() {
+            let rest = value_after_key(lines[start], key);
+            if !(rest.is_empty() || rest.starts_with('{') && rest.ends_with('}')) {
+                return Err(Error::Invalid(format!(
+                    "cannot edit `{key}`: expected block or single-line mapping"
+                )));
+            }
+            end += 1;
+            while end < lines.len()
+                && (lines[end].trim().is_empty() || indent_width(lines[end]) > 0)
+            {
+                end += 1;
+            }
+            while end > start + 1 && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+        }
+        let mut out = lines[..start].concat();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(ending);
+        }
+        let map = value
+            .as_object()
+            .ok_or_else(|| Error::Internal("expected object".into()))?;
+        if !map.is_empty() {
+            out.push_str(&format!("{key}:{ending}"));
+            for (k, v) in map {
+                out.push_str(&format!("  {k}: {v}{ending}"));
+            }
+        }
+        out.push_str(&lines[end..].concat());
+        self.fm = out;
+        Ok(())
+    }
+
     /// Replace a list-of-maps key (`watch:`) as one span. Empty writes `key: []`.
     /// Surrounding keys, comments, and the body stay byte-for-byte intact.
     pub fn set_map_list(&mut self, key: &str, entries: &[Vec<(String, String)>]) -> Result<()> {

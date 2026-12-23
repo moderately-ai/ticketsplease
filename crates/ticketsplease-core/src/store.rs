@@ -431,7 +431,7 @@ impl Store {
         let ls = Command::new("git")
             .arg("-C")
             .arg(&self.repo_root)
-            .args(["ls-tree", "--name-only", &tree])
+            .args(["ls-tree", "--name-only", "-z", &tree])
             .output()
             .map_err(|e| Error::Invalid(format!("failed to run git: {e}")))?;
         if !ls.status.success() {
@@ -440,7 +440,7 @@ impl Store {
         // One `cat-file --batch` for every comment blob rather than a `git show` each.
         let listing = String::from_utf8_lossy(&ls.stdout);
         let specs: Vec<String> = listing
-            .lines()
+            .split('\0')
             .filter(|l| l.ends_with(".md"))
             .map(|name| format!("{git_ref}:{rel}/{name}"))
             .collect();
@@ -948,7 +948,8 @@ impl Store {
         let path = ticket
             .source_path()
             .map_or_else(|| self.path_for(&ticket.id), Path::to_path_buf);
-        write_atomic(&path, &ticket.render())
+        write_atomic(&path, &ticket.render())?;
+        self.sync_lease(ticket)
     }
 
     /// Create a ticket with an explicit id (idempotent + atomic). Re-creating

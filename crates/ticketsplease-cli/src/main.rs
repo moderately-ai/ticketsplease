@@ -3,12 +3,14 @@
 mod advisory;
 mod cli;
 mod commands;
+mod execution;
 mod format;
 mod recipe;
 mod skill;
 mod templates;
 mod update;
 mod update_check;
+mod work;
 
 use std::process::ExitCode;
 

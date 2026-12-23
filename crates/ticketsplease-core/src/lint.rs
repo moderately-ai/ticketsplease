@@ -44,6 +44,14 @@ pub fn lint(store: &Store) -> Result<Vec<Diagnostic>> {
 /// migration-drift count from them — get one walk of the store instead of two.
 pub fn lint_with_tickets(store: &Store) -> Result<(Vec<Diagnostic>, Vec<Ticket>)> {
     let mut diags = Vec::new();
+    if let Err(e) = store.history() {
+        diags.push(Diagnostic {
+            file: store.config.tickets_dir.clone(),
+            id: None,
+            code: "invalid-execution",
+            message: e.message(),
+        });
+    }
     let mut tickets = Vec::new();
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     let registry = store.config.state_registry();
@@ -300,6 +308,20 @@ pub fn lint_with_tickets(store: &Store) -> Result<(Vec<Diagnostic>, Vec<Ticket>)
             .source_path()
             .map(|p| rel(&store.repo_root, p))
             .unwrap_or_else(|| format!("{}/{}.md", store.config.tickets_dir, ticket.id));
+        if let Err(e) = store
+            .config
+            .graph
+            .validate_ticket(ticket)
+            .and_then(|_| store.config.graph.validate_targets(ticket, &known))
+            .and_then(|_| store.validate_references(ticket))
+        {
+            diags.push(Diagnostic {
+                file: file.clone(),
+                id: Some(ticket.id.clone()),
+                code: "invalid-work",
+                message: e.message(),
+            });
+        }
         if let Some(dup) = crate::watch::duplicate_watch(&ticket.watch) {
             diags.push(Diagnostic {
                 file: file.clone(),

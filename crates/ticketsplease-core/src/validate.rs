@@ -164,6 +164,10 @@ pub fn validate_plan(
     };
     for planned in &plan.planned_creates {
         let t = &planned.ticket_overlay;
+        config.graph.validate_ticket(t)?;
+        if opts.validate_refs {
+            config.graph.validate_targets(t, &ids)?;
+        }
         if let Some(dup) = watch::duplicate_watch(&t.watch) {
             return Err(Error::Invalid(format!(
                 "ticket `{}`: duplicate watch `on: {}` `of: {}`",
@@ -201,6 +205,7 @@ mod tests {
             defaults: Default::default(),
             workflow: Default::default(),
             guard: Default::default(),
+            graph: Default::default(),
             scheduler: Default::default(),
             maintenance: Default::default(),
             output: Default::default(),
@@ -230,6 +235,7 @@ mod tests {
             body: String::new(),
             template: None,
             watch: None,
+            work: Default::default(),
         }
     }
 

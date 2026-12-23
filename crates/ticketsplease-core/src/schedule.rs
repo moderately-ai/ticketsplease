@@ -81,7 +81,9 @@ impl<'a> Graph<'a> {
 
     fn dispatchable(&self, tickets: &'a [Ticket]) -> Vec<&'a Ticket> {
         let mut out: Vec<&Ticket> = tickets.iter().filter(|t| self.is_dispatchable(t)).collect();
-        out.sort_by(|a, b| (a.priority, &a.id).cmp(&(b.priority, &b.id)));
+        out.sort_by(|a, b| {
+            crate::rank::compare(a, b).then_with(|| (a.priority, &a.id).cmp(&(b.priority, &b.id)))
+        });
         out
     }
 }
@@ -474,9 +476,11 @@ fn next_from_nodes<'a>(
     }
 
     nodes.sort_by(|a, b| {
-        scores[b.id.as_str()]
-            .cmp(&scores[a.id.as_str()])
-            .then_with(|| a.id.cmp(&b.id))
+        crate::rank::compare(a, b).then_with(|| {
+            scores[b.id.as_str()]
+                .cmp(&scores[a.id.as_str()])
+                .then_with(|| a.id.cmp(&b.id))
+        })
     });
 
     let want = parallel.max(1);
@@ -1085,10 +1089,12 @@ impl<'a> ConflictGraph<'a> {
         // Colour by descending degree, tie-break (priority, id).
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&x, &y| {
-            self.adj[y].len().cmp(&self.adj[x].len()).then_with(|| {
-                (self.nodes[x].priority, &self.nodes[x].id)
-                    .cmp(&(self.nodes[y].priority, &self.nodes[y].id))
-            })
+            crate::rank::compare(self.nodes[x], self.nodes[y])
+                .then_with(|| self.adj[y].len().cmp(&self.adj[x].len()))
+                .then_with(|| {
+                    (self.nodes[x].priority, &self.nodes[x].id)
+                        .cmp(&(self.nodes[y].priority, &self.nodes[y].id))
+                })
         });
         let mut colour = vec![usize::MAX; n];
         for &i in &order {
@@ -1108,7 +1114,10 @@ impl<'a> ConflictGraph<'a> {
             batches[c].push(self.nodes[i]);
         }
         for batch in &mut batches {
-            batch.sort_by(|a, b| (a.priority, &a.id).cmp(&(b.priority, &b.id)));
+            batch.sort_by(|a, b| {
+                crate::rank::compare(a, b)
+                    .then_with(|| (a.priority, &a.id).cmp(&(b.priority, &b.id)))
+            });
         }
         batches
     }

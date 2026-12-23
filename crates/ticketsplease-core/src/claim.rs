@@ -4,11 +4,9 @@
 //! from git: `refs/ticketsplease/claim/<id>` is a short-lived **mutex**, acquired
 //! with a *create-only* ref update (`git update-ref <ref> HEAD ""`, which git
 //! serializes so exactly one of N racing callers wins) and held only across the
-//! read-modify-write of the ticket. The durable claim itself lives in the ticket
-//! frontmatter: `assignee` plus a `lease_expires_at` epoch deadline. Holding the
-//! mutex across the whole RMW is what makes claiming correct — a second agent
-//! waits for the mutex rather than observing a half-written claim, so it can never
-//! race in and steal a claim that is still being recorded.
+//! read-modify-write. The lease is published in the shared Git directory and
+//! mirrored in ticket frontmatter. The mutex alone is insufficient: a sibling
+//! worktree can hold a different snapshot, even after the first writer commits.
 //!
 //! The lease handles the common failure: an agent claims a ticket, then dies while
 //! working. The mutex was already released after the claim, so the next claimer
@@ -43,6 +41,7 @@ pub struct ClaimOutcome {
     pub id: String,
     pub assignee: String,
     pub lease_expires_at: u64,
+    pub lease_id: String,
     /// Whether this claim took over a prior claim (an expired lease, or a live one
     /// via `--force`).
     pub stolen: bool,
@@ -76,8 +75,23 @@ pub fn claim(
 ) -> Result<ClaimOutcome> {
     validate_default_shared_scopes(store)?;
     validate_default_watches(store)?;
-    let ticket = store.load(id)?; // NotFound (exit 4) if the id is unknown
+    crate::store::validate_slug(id)?;
+    // Report ticket errors even in an uncommitted board; recheck under the mutex.
+    candidate(store, id, agent)?;
+    acquire_mutex(store, id)?;
+    let result = claim_locked(store, id, agent, ttl_secs, force);
+    release_mutex(&store.repo_root, id);
+    result
+}
+
+fn candidate(store: &Store, id: &str, agent: &str) -> Result<Ticket> {
+    let ticket = store.load(id)?;
     let registry = store.config.state_registry();
+    if !registry.contains(&ticket.status) || ticket.id != id || agent.trim().is_empty() {
+        return Err(Error::Invalid(format!(
+            "invalid claim for `{id}`: check id, status and agent"
+        )));
+    }
     // Claimable = a dispatchable state, or already at the claim target (a renewal). A
     // terminal/parked ticket is a state conflict, not bad input.
     let claimable =
@@ -93,13 +107,24 @@ pub fn claim(
     // which exclude such tickets from dispatch. Only `done` satisfies. A `closed`
     // (abandoned) dependency is called out distinctly: the ticket is orphaned, so the
     // operator should re-point it, waive the dep, or close it — not wait on work that will
-    // never land. Dangling deps are lint's concern, so only existing deps gate.
-    let unmet: Vec<Ticket> = ticket
-        .dependencies
-        .iter()
-        .filter_map(|dep| store.load(dep).ok())
-        .filter(|d| !d.completes_dependencies())
-        .collect();
+    // never land. Never discard a missing or unparseable prerequisite.
+    let mut unmet = Vec::new();
+    for dep in &ticket.dependencies {
+        crate::store::validate_slug(dep)?;
+        let mut prerequisite = store.load(dep).map_err(|e| {
+            Error::Invalid(format!("cannot claim `{id}`: prerequisite `{dep}`: {e}"))
+        })?;
+        if prerequisite.id != *dep {
+            return Err(Error::Invalid(format!(
+                "prerequisite `{dep}` has mismatched id"
+            )));
+        }
+        store.overlay_leases(std::slice::from_mut(&mut prerequisite))?;
+        store.config.graph.validate_ticket(&prerequisite)?;
+        if !prerequisite.completes_dependencies() {
+            unmet.push(prerequisite);
+        }
+    }
     let closed: Vec<String> = unmet
         .iter()
         .filter(|d| d.is_terminal())
@@ -124,13 +149,14 @@ pub fn claim(
         )));
     }
 
-    acquire_mutex(store, id)?;
-    let result = claim_locked(store, id, agent, ttl_secs, force);
-    release_mutex(&store.repo_root, id);
-    result
+    if !store.config.graph.dispatchable(&ticket) {
+        return Err(Error::Conflict(format!(
+            "ticket `{id}` belongs to a non-dispatching backlog"
+        )));
+    }
+    Ok(ticket)
 }
 
-/// The claim decision, made while holding the mutex so no one else can be mid-write.
 fn claim_locked(
     store: &Store,
     id: &str,
@@ -138,9 +164,10 @@ fn claim_locked(
     ttl_secs: u64,
     force: bool,
 ) -> Result<ClaimOutcome> {
-    let mut ticket = store.load(id)?;
+    let mut ticket = candidate(store, id, agent)?;
+    let takeover = store.begin_lease(&mut ticket, agent, force)?;
     let now = now_secs();
-    let renewed = ticket.assignee.as_deref() == Some(agent);
+    let renewed = ticket.assignee.as_deref() == Some(agent) && ticket.lease_live(now);
     let stolen = match (ticket.assignee.as_deref(), ticket.lease_expires_at) {
         // Refreshing my own claim — always fine, extends the lease.
         (Some(holder), _) if holder == agent => false,
@@ -176,12 +203,15 @@ fn claim_locked(
             false
         };
     ticket.set_claim(agent, lease, &store.config.state_registry())?;
+    store.config.graph.validate_ticket(&ticket)?;
+    store.reserve(&ticket)?;
     store.save(&ticket)?;
     Ok(ClaimOutcome {
         id: id.to_string(),
         assignee: agent.to_string(),
         lease_expires_at: lease,
-        stolen,
+        lease_id: ticket.lease_id.expect("set_claim allocates a generation"),
+        stolen: stolen || takeover,
         renewed,
         default_shared_scopes_added,
         default_watch_added,
@@ -242,6 +272,7 @@ pub fn release(store: &Store, id: &str, agent: Option<&str>, force: bool) -> Res
 
 fn release_locked(store: &Store, id: &str, agent: Option<&str>, force: bool) -> Result<bool> {
     let mut ticket = store.load(id)?;
+    store.check_owner(&ticket)?;
     let registry = store.config.state_registry();
     if ticket.assignee.is_none() && registry.primary_open() != Some(ticket.status.as_str()) {
         return Ok(false); // nothing to release
@@ -266,6 +297,7 @@ fn release_locked(store: &Store, id: &str, agent: Option<&str>, force: bool) -> 
         }
     }
     ticket.clear_claim(&registry)?;
+    store.config.graph.validate_ticket(&ticket)?;
     store.save(&ticket)?;
     Ok(true)
 }

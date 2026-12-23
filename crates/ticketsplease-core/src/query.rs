@@ -40,8 +40,12 @@ pub enum Predicate {
 }
 
 /// The ticket fields a `--where` term can match on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Field {
+    Kind,
+    Backlog,
+    Custom(String),
+    Relation(String),
     /// `status:<value>` — exact lifecycle status.
     Status,
     /// `priority:<value>` — exact priority (p0..p3).
@@ -63,7 +67,7 @@ pub enum Field {
 }
 
 /// The queryable field names, for error messages and help text.
-const VALID_FIELDS: &str = "status, priority, tag, scope, assignee, id, dep, related, reason";
+const VALID_FIELDS: &str = "status, priority, tag, scope, assignee, id, dep, related, reason, kind, backlog, field.NAME, link.NAME";
 
 impl Field {
     fn parse(name: &str) -> Result<Self> {
@@ -77,6 +81,14 @@ impl Field {
             "dep" | "dependency" => Field::Dep,
             "related" => Field::Related,
             "reason" => Field::Reason,
+            "kind" => Field::Kind,
+            "backlog" => Field::Backlog,
+            _ if name.starts_with("field.") && name.len() > 6 => {
+                Field::Custom(name[6..].to_owned())
+            }
+            _ if name.starts_with("link.") && name.len() > 5 => {
+                Field::Relation(name[5..].to_owned())
+            }
             other => {
                 return Err(Error::Invalid(format!(
                     "unknown query field `{other}` (valid: {VALID_FIELDS})"
@@ -87,6 +99,41 @@ impl Field {
 }
 
 impl Predicate {
+    pub fn validate(&self, schema: &crate::work::Schema) -> Result<()> {
+        match self {
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.validate(schema)?;
+                b.validate(schema)?;
+            }
+            Self::Not(a) => a.validate(schema)?,
+            Self::Term {
+                field: Field::Custom(k),
+                value,
+            } => {
+                schema.field(k)?.parse(value)?;
+            }
+            Self::Term {
+                field: Field::Relation(k),
+                ..
+            } if !schema.relations.contains_key(k) => {
+                return Err(Error::Invalid(format!("unknown relation `{k}`")))
+            }
+            Self::Term {
+                field: Field::Kind,
+                value,
+            } if !schema.kinds.contains_key(value) => {
+                return Err(Error::Invalid(format!("unknown kind `{value}`")))
+            }
+            Self::Term {
+                field: Field::Backlog,
+                value,
+            } if !schema.backlogs.contains_key(value) => {
+                return Err(Error::Invalid(format!("unknown backlog `{value}`")))
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     /// Whether `ticket` satisfies this predicate.
     #[must_use]
     pub fn matches(&self, ticket: &Ticket) -> bool {
@@ -98,6 +145,24 @@ impl Predicate {
                 // Status is a workflow-defined string (custom states allowed), so it is a
                 // plain name match — a typo simply matches nothing, like `tag:`.
                 Field::Status => ticket.status == *value,
+                Field::Kind => ticket.work.kind.as_ref() == Some(value),
+                Field::Backlog => ticket.work.backlog.as_ref() == Some(value),
+                Field::Custom(key) => ticket.work.fields.get(key).is_some_and(|v| match v {
+                    serde_json::Value::String(s) => s == value,
+                    serde_json::Value::Bool(b) => value.parse::<bool>() == Ok(*b),
+                    serde_json::Value::Number(n) if n.is_i64() => {
+                        value.parse::<i64>().is_ok_and(|i| Some(i) == n.as_i64())
+                    }
+                    serde_json::Value::Number(n) => {
+                        value.parse::<f64>().is_ok_and(|i| Some(i) == n.as_f64())
+                    }
+                    _ => false,
+                }),
+                Field::Relation(key) => ticket
+                    .work
+                    .links
+                    .iter()
+                    .any(|l| l.relation == *key && l.target == *value),
                 // Priority is validated at parse time, so the re-parse here cannot fail.
                 Field::Priority => Priority::from_str(value).is_ok_and(|p| ticket.priority == p),
                 Field::Tag => ticket.tags.iter().any(|x| x == value),

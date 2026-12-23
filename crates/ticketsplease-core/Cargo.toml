@@ -18,5 +18,9 @@ globset = { workspace = true }
 rayon = { workspace = true }
 sha2 = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Advisory lock shared by worktrees, released on process exit (Rust 1.80).
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true

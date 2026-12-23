@@ -183,6 +183,7 @@ pub struct CreateSpec {
     pub template: Option<String>,
     /// Watches to write. `None` omits the key; `Some` writes the list (`[]` is opt-out).
     pub watch: Option<Vec<crate::ticket::Watch>>,
+    pub work: crate::work::Work,
 }
 
 /// One planned create with a frozen final id and fully rendered body.
@@ -291,6 +292,7 @@ impl CreateRenderer for TicketRenderer {
             &spec.body,
         )
         .and_then(|mut t| {
+            t.set_work(spec.work.clone())?;
             if let Some(watch) = &spec.watch {
                 t.set_watch(watch)?;
             }
@@ -351,6 +353,7 @@ pub fn plan_creates(
             &spec.tags,
             "", // overlay body unused for link/cycle validation
         )?;
+        ticket_overlay.set_work(spec.work.clone())?;
         if let Some(watch) = &spec.watch {
             ticket_overlay.set_watch(watch)?;
         }
@@ -505,6 +508,7 @@ mod tests {
             body: "body\n".into(),
             template: None,
             watch: None,
+            work: Default::default(),
         }
     }
 

@@ -80,20 +80,20 @@ case exit:
   other -> a setup problem (4 = no ticket resolved, 3 = bad input); fix and retry.
 ```
 
-The guard's hard gate is **under-declaration** (a scope escape) — exit 6, always. A **declared-area overlap** with an open sibling is a non-failing **WARN** by default: under parallel dispatch it is the normal state, so it is reported (glance at it, coordinate if needed) but does not block the merge — keeping the exit-6 signal meaningful for the escape it is meant to catch. Opt an overlap into gating with `--strict` or `[guard] gate_collisions = true` when you want the stricter net. The guard reads the `[scopes]`/`[guard]` config from `--base` (not the checked-out branch, which may carry a stale/empty config), and reads sibling tickets' in-flight status from their `tkt/*` branch tips — so an overlap against a worker who is `in-progress` on its own branch is reported even when your checkout still shows that sibling as `todo`. Override the config source with `--config-ref` and the branch namespace with `--prefix`.
+The guard's hard gate is **under-declaration** (a scope escape) — exit 6, always. A **declared-area overlap** with an open sibling is a non-failing **WARN** by default: under parallel dispatch it is the normal state, so it is reported (glance at it, coordinate if needed) but does not block the merge — keeping the exit-6 signal meaningful for the escape it is meant to catch. Opt an overlap into gating with `--strict` or `[guard] gate_collisions = true` when you want the stricter net. The guard reads the `[scopes]`/`[guard]` config from `--base` (not the checked-out branch, which may carry a stale/empty config), and reads sibling tickets' in-flight status from their `tkt/*` branch tips and shared leases, even when your checkout predates a claim. With `--require-coverage` or `[guard] require_coverage = true`, also check `uncovered` for any changes outside the scope map. Override the config source with `--config-ref` and the branch namespace with `--prefix`.
 
 ## Observing workers mid-flight
 
-Workers advance status on their own `tkt/<id>` branches, so an orchestrator on `main` can't see it via `list` (working-tree only) until merge. Three commands read across branches without a checkout:
+Workers advance status on their own branches. `list` and scheduling commands overlay shared lease state on local tickets. A completed assignment that has not reached this branch appears as `awaiting-merge`; its dependents stay blocked. Use these commands to inspect live activity and committed branch state separately:
 
 - `ticketsplease events --watch --since <cursor>` — the **multiplexed** wake-on-event across *all* tickets at once: returns the moment any worker changes status, claims, releases, or comments. Events live in `.git` refs, so you see them **without waiting for a commit** (unlike `status`/`show --ref`, which read committed branch state). Loop it, advancing `--since` to the last id you saw, to consume the stream without missing a transition. Prefer this to spawning N single-ticket watchers.
 - `ticketsplease comment add <id> --as <w> --body -` / `comment list <id>` — leave durable notes on a ticket (blocked-reasons, decisions, questions) and read the union of the worktree plus matching `tkt/<id>` tip from `main`. Use exact `--ref` or `--comment-source` only when isolating provenance. Each `comment add` also rings the event doorbell above.
 - `ticketsplease status --all-branches` — every `tkt/*` branch's ticket status at its committed tip; a simple snapshot when you don't need the live stream.
-- `ticketsplease reconcile` — diff the board against git: in-progress tickets with no branch **and no live claim lease** (a dispatch that never started or was abandoned — a freshly-claimed ticket still holds its lease and is *not* flagged, so this stays clean during normal claim-then-branch until a lease actually expires), live `tkt/*` branches whose ticket still reads todo/ready (work the board doesn't reflect), and orphan branches. The board and git drift independently; run this before each dispatch round (exit 3 on drift) so you can trust `tracks`/`ready` before fanning out.
+- `ticketsplease reconcile` — diff the board against git: in-progress tickets with no branch **and no live claim lease** (a dispatch that never started or was abandoned — a freshly-claimed ticket still holds its lease and is *not* flagged, so this stays clean during normal claim-then-branch until a lease actually expires), live `tkt/*` branches whose ticket still appears dispatchable (work the board doesn't reflect), and orphan branches. The board and git drift independently; run this before each dispatch round (exit 3 on drift) so you can trust `tracks`/`ready` before fanning out.
 - `ticketsplease watch <id> --until review --timeout <secs>` — block until one worker reaches a status (exit 0) or give up (exit 7). It auto-resolves the `tkt/<id>` branch.
 - `ticketsplease show <id>` — read one ticket plus the deduplicated worktree/branch comment thread; ticket collections expose `comment_count`. Add `--ref tkt/<id>` for an exact committed branch view.
 
-**Dual-writer note:** claim *before* the worker branches. `claim` flips the ticket to `in-progress` in `main`, so when the worker branches off `main` the base and branch agree on status; the worker's later `set --status review` then merges cleanly. Writing status on `main` *after* the worker has already changed it on its branch is what produces a trivial status merge conflict.
+**Assignment handoff:** claim inside the worker checkout, or commit the claim before branching from it. Don't mutate a sibling's stale ticket. A fresh claim returns a `lease_id`; use `set <id> --status done --if-lease <lease_id>` for delayed completion. Refresh on conflict instead of overriding a newer assignment.
 
 ## Keeping the graph honest
 
@@ -104,16 +104,9 @@ Workers advance status on their own `tkt/<id>` branches, so an orchestrator on `
 
 ## Cross-clone (multi-machine) propagation
 
-The live signals are local to one clone by default. Events live under `refs/ticketsplease/events/*` and the claim locks under `refs/ticketsplease/claim/*`; comments are files under `<tickets_dir>/<id>.comments/`. None of these propagate via a plain `git push`/`pull`:
+Linked worktrees share the live registry in the Git common directory (`ticketsplease-leases`), the short-lived claim mutex and local event refs. Independent clones do not. Pushing lock refs cannot provide distributed mutual exclusion. Use a single clone for mutually exclusive dispatch or a separate coordination service. Do not mix old and new claim writers in one clone. Commit tickets, comments, acknowledgments and execution receipts for portable history. A lease expiry permits a new claim; it does not prove the original worker stopped.
 
-- **Events and claim refs** are custom refs outside `refs/heads/*`, so a default push ignores them. To share them across machines, push/fetch them explicitly, e.g. `git push <remote> 'refs/ticketsplease/*:refs/ticketsplease/*'` (and the matching fetch refspec in `.git/config`). Claim locks shared this way give cross-machine mutual exclusion; events shared this way give a cross-machine doorbell.
-- **Comments** are working-tree files, so they propagate only once committed and merged like any other file — `git add <tickets_dir>/<id>.comments && git commit` on the worker's branch, then merge.
-
-This is invisible in the common single-machine case (one shared working tree or sibling worktrees of one clone, where `.git` is shared) — but across machines, an orchestrator that never sets the refspec will see an empty `events`/`claims` view and conclude, wrongly, that nothing is happening. For multi-clone orchestration, configure the refspec once and commit the comments dir.
-
-## One-shot, stateless
-
-Every invocation is independent and offline — no daemon, and the only shared state is git-tracked: the ticket files plus the claim locks (refs under `refs/ticketsplease/claim/`). An agent calls `ticketsplease claim`/`next`, does the work, calls `ticketsplease guard`, sets status or releases, and moves on. This makes the tool safe to drive from a loop and trivial to retry — a retried or crashed run leaves no corrupt state, and an abandoned claim simply expires on its lease so the ticket returns to the pool.
+For checking unlinked changes and tracing the effect of a revised requirement, read [the work graph reference](work-graph.md).
 
 ---
 

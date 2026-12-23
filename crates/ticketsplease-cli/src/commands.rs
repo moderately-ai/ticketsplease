@@ -579,6 +579,11 @@ fn validate_write(
 pub fn create(repo: &Path, fmt: Format, args: &CreateArgs) -> Result<()> {
     let store = Store::open(repo)?;
     if let Some(from) = &args.from {
+        if args.work.supplied() {
+            return Err(Error::Invalid(
+                "set kind, backlog and fields on each --from entry".into(),
+            ));
+        }
         return create_batch(&store, fmt, from, args.dry_run, args.no_validate);
     }
     let title = args
@@ -666,6 +671,8 @@ pub fn create(repo: &Path, fmt: Format, args: &CreateArgs) -> Result<()> {
             &tags,
             &body,
         )?;
+        t.set_work(args.work.apply(&store.config, Default::default(), &[])?)?;
+        store.config.graph.validate_ticket(&t)?;
         if let Some(w) = &watches {
             t.set_watch(w)?;
         }
@@ -778,6 +785,14 @@ fn emit_create_results(
 struct TicketSpec {
     title: String,
     #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    backlog: Option<String>,
+    #[serde(default)]
+    fields: BTreeMap<String, Value>,
+    #[serde(default)]
+    links: Vec<ticketsplease_core::work::Link>,
+    #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     status: Option<String>,
@@ -864,6 +879,7 @@ impl CreateRenderer for BatchCreateRenderer<'_> {
             &body,
         )
         .and_then(|mut t| {
+            t.set_work(spec.work.clone())?;
             if let Some(watch) = &spec.watch {
                 t.set_watch(watch)?;
             }
@@ -907,7 +923,20 @@ fn create_batch(
                 .config
                 .default_shared_scope_additions(&scopes, &shared_scopes),
         );
+        let backlog = s.backlog.or_else(|| {
+            s.kind
+                .as_ref()
+                .and_then(|k| store.config.graph.kinds.get(k)?.backlog.clone())
+        });
         create_specs.push(CreateSpec {
+            work: ticketsplease_core::work::Work {
+                kind: s.kind,
+                rank_seed: None,
+                backlog,
+                fields: s.fields,
+                links: s.links,
+                moves: vec![],
+            },
             id: s.id,
             title: s.title,
             status,
@@ -941,6 +970,11 @@ fn create_batch(
         ValidationOptions::full()
     };
     validate_plan(&store.config, &snapshot, &plan, opts).map_err(enrich_auto_id_hint)?;
+    if !no_validate {
+        for pc in &plan.planned_creates {
+            store.validate_references(&pc.ticket_overlay)?;
+        }
+    }
 
     if dry_run {
         return emit_create_results(fmt, store, &plan.create_results, true);
@@ -996,7 +1030,14 @@ fn apply_set_field_mutations(
     ticket: &mut Ticket,
     args: &SetArgs,
     registry: &StateRegistry,
+    config: &Config,
 ) -> Result<bool> {
+    if args.work.supplied() || !args.remove_field.is_empty() {
+        ticket.set_work(
+            args.work
+                .apply(config, ticket.work.clone(), &args.remove_field)?,
+        )?;
+    }
     if let Some(title) = &args.title {
         ticket.set_title(title)?;
     }
@@ -1130,6 +1171,7 @@ fn set_single(store: &Store, fmt: Format, args: &SetArgs) -> Result<()> {
     let id = args.id.as_deref().expect("single set has an id");
     let registry = store.config.state_registry();
     let mut ticket = store.load(id)?;
+    store.expect_lease(&ticket, args.if_lease.as_deref())?;
     let before = ticket.render();
     let status_before = ticket.status.clone();
 
@@ -1138,7 +1180,8 @@ fn set_single(store: &Store, fmt: Format, args: &SetArgs) -> Result<()> {
         Some(to) => check_transition(&store.config, &status_before, to, args.force)?,
         None => false,
     };
-    let deps_added = apply_set_field_mutations(&mut ticket, args, &registry)?;
+    let deps_added = apply_set_field_mutations(&mut ticket, args, &registry, &store.config)?;
+    store.config.graph.validate_ticket(&ticket)?;
     // Validate what this edit *adds* (undefined scopes, dangling related/dependency ids).
     // Only additions are checked — an unrelated edit must not fail on a ticket's
     // pre-existing dangling link; removals need no check.
@@ -1307,7 +1350,9 @@ fn set_bulk(repo: &Path, store: &Store, fmt: Format, args: &SetArgs) -> Result<(
                 }
             }
         }
-        any_deps_added |= apply_set_field_mutations(ticket, args, &registry)?;
+        store.check_owner(ticket)?;
+        any_deps_added |= apply_set_field_mutations(ticket, args, &registry, &store.config)?;
+        store.config.graph.validate_ticket(ticket)?;
         if ticket.is_terminal() {
             ticket.clear_lease();
         }
@@ -1342,6 +1387,9 @@ fn set_bulk(repo: &Path, store: &Store, fmt: Format, args: &SetArgs) -> Result<(
             .collect();
         let plan = plan_upserts(&upserts);
         store.commit(&plan)?;
+        for i in &to_save {
+            store.sync_lease(&all[*i])?;
+        }
         for (id, data) in &events {
             let _ = store.emit_event("status", id, None, data.clone());
         }
@@ -1417,11 +1465,13 @@ pub fn close(repo: &Path, fmt: Format, args: &CloseArgs) -> Result<()> {
         })?
         .to_string();
     let mut ticket = store.load(&args.id)?;
+    store.expect_lease(&ticket, args.if_lease.as_deref())?;
     let before = ticket.render();
     let status_before = ticket.status.clone();
 
     let forced = check_transition(&store.config, &status_before, &dropped, args.force)?;
     ticket.set_status(&dropped, &registry)?;
+    store.config.graph.validate_ticket(&ticket)?;
     if let Some(reason) = &args.reason {
         ticket.set_closed_reason(reason.parse()?)?;
     }
@@ -1458,6 +1508,7 @@ pub fn reopen(repo: &Path, fmt: Format, args: &ReopenArgs) -> Result<()> {
     let store = Store::open(repo)?;
     let registry = store.config.state_registry();
     let mut ticket = store.load(&args.id)?;
+    store.check_owner(&ticket)?;
     let status_before = ticket.status.clone();
     if !ticket.is_terminal() {
         return Err(Error::Invalid(format!(
@@ -1479,6 +1530,7 @@ pub fn reopen(repo: &Path, fmt: Format, args: &ReopenArgs) -> Result<()> {
     let forced = check_transition(&store.config, &status_before, target, args.force)?;
     let before = ticket.render();
     ticket.set_status(target, &registry)?; // clears closed_reason/closed_note atomically
+    store.config.graph.validate_ticket(&ticket)?;
     let changed = ticket.render() != before;
     if changed && !args.dry_run {
         store.save(&ticket)?;
@@ -1504,6 +1556,9 @@ pub fn reopen(repo: &Path, fmt: Format, args: &ReopenArgs) -> Result<()> {
 /// ignore it unless `[scheduler].related_weight` is positive. The CLI arg-group
 /// guarantees exactly one target is set.
 pub fn link(repo: &Path, fmt: Format, args: &LinkArgs) -> Result<()> {
+    if let Some(relation) = &args.relation {
+        return crate::work::named_link(repo, fmt, args, relation);
+    }
     let related = args.related.is_some();
     let target = args
         .depends_on
@@ -1518,6 +1573,7 @@ pub fn link(repo: &Path, fmt: Format, args: &LinkArgs) -> Result<()> {
     }
     let store = Store::open(repo)?;
     let mut ticket = store.load(&args.id)?;
+    store.check_owner(&ticket)?;
 
     // Removal never validates the target: a dangling reference (its ticket was
     // deleted) must be cleanable without hand-editing the file.
@@ -1614,7 +1670,7 @@ pub fn show(repo: &Path, fmt: Format, output: OutputOverrides, args: &ShowArgs) 
         ));
     }
     let (mode, default_query) = comment_policy(&store, output, CommentContext::Detail, "tkt/");
-    let (ticket, query) = match &args.r#ref {
+    let (mut ticket, query) = match &args.r#ref {
         Some(git_ref) => (
             store.load_at_ref(&args.id, git_ref)?,
             CommentQuery::Ref {
@@ -1623,12 +1679,19 @@ pub fn show(repo: &Path, fmt: Format, output: OutputOverrides, args: &ShowArgs) 
         ),
         None => (store.load(&args.id)?, default_query),
     };
+    if args.r#ref.is_none() {
+        store.overlay_leases(std::slice::from_mut(&mut ticket))?;
+    }
     let comments = load_comments(&store, std::slice::from_ref(&args.id), mode, &query)?;
     let board = store.load_all_lenient()?.0;
     let fired = load_fired(&store, &ticket, &board)?;
     match fmt {
         Format::Json => {
             let mut v = ticket_json(&ticket);
+            crate::work::annotate(&mut v, &ticket);
+            if !ticket.work.moves.is_empty() {
+                v["rank_history"] = json!(ticket.work.moves);
+            }
             enrich_comment_json(&mut v, &ticket.id, &comments);
             v["needs_review"] = json!(fired.iter().map(fired_watch_json).collect::<Vec<_>>());
             print_json(&v)
@@ -1642,6 +1705,26 @@ pub fn show(repo: &Path, fmt: Format, output: OutputOverrides, args: &ShowArgs) 
             );
             println!("  status:   {}", ticket.status);
             println!("  priority: {}", ticket.priority);
+            if let Some(k) = &ticket.work.kind {
+                println!("  kind: {k}");
+            }
+            if let Some(b) = &ticket.work.backlog {
+                println!(
+                    "  backlog: {b} (key {})",
+                    ticketsplease_core::rank::position(&ticket)
+                );
+            }
+            for (k, v) in &ticket.work.fields {
+                println!("  {k}: {v}");
+            }
+            for l in &ticket.work.links {
+                println!(
+                    "  {}: {} ({})",
+                    l.relation,
+                    l.target,
+                    l.revision.as_deref().unwrap_or("live")
+                );
+            }
             let line = |label: &str, items: &[String]| {
                 if !items.is_empty() {
                     println!("  {label}: {}", items.join(", "));
@@ -1788,7 +1871,17 @@ pub fn events(repo: &Path, fmt: Format, args: &EventsArgs) -> Result<()> {
     // Validate filters so a typo (`--type bogs`, a ghost ticket) fails loudly rather
     // than silently masking the whole stream as empty.
     if let Some(kind) = &args.kind {
-        const KNOWN: [&str; 5] = ["comment", "status", "claim", "release", "ack"];
+        const KNOWN: &[&str] = &[
+            "comment",
+            "status",
+            "claim",
+            "release",
+            "ack",
+            "rank",
+            "link",
+            "execution-start",
+            "execution-finish",
+        ];
         if !KNOWN.contains(&kind.as_str()) {
             return Err(Error::Invalid(format!(
                 "unknown event type `{kind}` (expected one of: {})",
@@ -1898,10 +1991,14 @@ pub fn list(repo: &Path, fmt: Format, output: OutputOverrides, args: &ListArgs) 
     // `--where`/`--view` are a full boolean expression; they compose (AND) with the
     // single-axis flags, so existing scripts keep working and add power on top.
     let predicate = resolve_filter(repo, args.where_.as_deref(), args.view.as_deref())?;
-    let (all, warnings) = store.load_all_lenient()?;
+    store.check_backlog(args.backlog.as_deref())?;
+    let (mut all, warnings) = store.load_all_lenient()?;
+    store.overlay_leases(&mut all)?;
+    all.sort_by(ticketsplease_core::rank::compare);
     let reviews = review_counts(&store, &all)?;
     let tickets: Vec<Ticket> = all
         .into_iter()
+        .filter(|t| args.backlog.is_none() || t.work.backlog == args.backlog)
         .filter(|t| status.map_or(true, |f| t.status.eq_ignore_ascii_case(f)))
         .filter(|t| priority.map_or(true, |p| t.priority == p))
         .filter(|t| args.scope.as_ref().map_or(true, |s| t.scopes.contains(s)))
@@ -1984,6 +2081,12 @@ fn resolve_filter(
     if let Some(expr) = where_ {
         preds.push(query::parse(expr)?);
     }
+    if !preds.is_empty() {
+        let config = Config::load(repo)?;
+        for p in &preds {
+            p.validate(&config.graph)?;
+        }
+    }
     Ok(preds
         .into_iter()
         .reduce(|a, b| query::Predicate::And(Box::new(a), Box::new(b))))
@@ -1992,6 +2095,7 @@ fn resolve_filter(
 /// `view save` — store (or overwrite) a named filter expression, validating it first.
 pub fn view_save(repo: &Path, fmt: Format, args: &ViewSaveArgs) -> Result<()> {
     let mut views = Views::load(repo)?;
+    query::parse(&args.expr)?.validate(&Config::load(repo)?.graph)?;
     let replaced = views.insert(&args.name, &args.expr)?;
     views.save(repo)?;
     match fmt {
@@ -2076,11 +2180,36 @@ pub fn view_delete(repo: &Path, fmt: Format, args: &ViewShowArgs) -> Result<()> 
 /// honoured) and then intersected with the selection. No selector = the whole board.
 pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupArgs) -> Result<()> {
     let store = Store::open(repo)?;
-    // Strict load: rollup reports readiness, which needs a valid (acyclic) graph.
-    let all = store.load_all()?;
+    // Keep the whole board for dependency and overlap calculations.
+    let mut all = store.dispatch_board(args.backlog.as_deref())?;
+    all.sort_by(ticketsplease_core::rank::compare);
     let predicate = resolve_filter(repo, args.where_.as_deref(), args.view.as_deref())?;
+    let linked = if let Some(target) = &args.target {
+        let query = ticketsplease_core::records::Lookup {
+            target,
+            relation: args.relation.as_deref(),
+            revision: None,
+            recursive: args.recursive,
+            live: true,
+        };
+        let hits = ticketsplease_core::records::incoming(&store, &all, query)?;
+        Some(
+            hits.into_iter()
+                .map(|r| r.from)
+                .filter(|id| *id != target)
+                .collect::<BTreeSet<_>>(),
+        )
+    } else {
+        None
+    };
     let selected: Vec<&Ticket> = all
         .iter()
+        .filter(|t| {
+            linked
+                .as_ref()
+                .map_or(true, |ids| ids.contains(t.id.as_str()))
+        })
+        .filter(|t| args.backlog.is_none() || t.work.backlog == args.backlog)
         .filter(|t| args.tag.as_ref().map_or(true, |tag| t.tags.contains(tag)))
         .filter(|t| predicate.as_ref().map_or(true, |p| p.matches(t)))
         .collect();
@@ -2148,9 +2277,27 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
         }
     }
 
+    let registry = store.config.state_registry();
+    let incomplete: Vec<_> = selected
+        .iter()
+        .filter(|t| t.class.is_dispatchable() && store.config.graph.dispatchable(t))
+        .filter_map(|t| {
+            let missing = store
+                .config
+                .graph
+                .missing_fields(t, registry.primary_open()?);
+            (!missing.is_empty()).then_some((&t.id, missing))
+        })
+        .collect();
+    let parked: Vec<_> = selected
+        .iter()
+        .copied()
+        .filter(|t| t.class.category == ticketsplease_core::Category::Parked)
+        .collect();
     let record_ids: Vec<String> = ready
         .iter()
         .map(|t| t.id.clone())
+        .chain(parked.iter().map(|t| t.id.clone()))
         .chain(blocked.iter().map(|(t, _)| t.id.clone()))
         .chain(orphaned.iter().map(|(t, _)| t.id.clone()))
         .collect::<BTreeSet<_>>()
@@ -2159,6 +2306,14 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
     let (comment_mode, query) = comment_policy(&store, output, CommentContext::Collection, "tkt/");
     let comments = load_comments(&store, &record_ids, comment_mode, &query)?;
 
+    let parked_json: Vec<_> = parked
+        .iter()
+        .map(|t| {
+            let mut v = ticket_summary(t);
+            enrich_comment_json(&mut v, &t.id, &comments);
+            v
+        })
+        .collect();
     let ready_json: Vec<Value> = ready
         .iter()
         .map(|t| {
@@ -2191,7 +2346,7 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
             let (claim_overlaps, stale_claims) = claim_context_json(&claim_context);
             print_json(&json!({
                 "schema_version": 1,
-                "selector": { "tag": args.tag, "where": args.where_, "view": args.view },
+                "selector": { "tag": args.tag, "where": args.where_, "view": args.view, "backlog":args.backlog, "target":args.target, "relation":args.relation, "recursive":args.recursive },
                 "total": total,
                 "done": done,
                 "closed": closed,
@@ -2200,6 +2355,8 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
                 "by_status": by_status,
                 "by_priority": by_priority,
                 "ready": ready_json,
+                "parked": parked_json,
+                "incomplete":incomplete.iter().map(|(id,fields)|json!({"id":id,"missing_fields":fields})).collect::<Vec<_>>(),
                 "blocked": blocked_json,
                 "orphaned": orphaned_json,
                 "claim_overlaps": claim_overlaps,
@@ -2211,7 +2368,11 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
                 (Some(tag), _, _) => format!("tag={tag}"),
                 (None, _, Some(view)) => format!("view={view}"),
                 (None, Some(_), None) => "filter".to_string(),
-                (None, None, None) => "(whole board)".to_string(),
+                (None, None, None) => match (&args.target, &args.backlog) {
+                    (Some(target), _) => format!("linked to {target}"),
+                    (_, Some(backlog)) => format!("backlog={backlog}"),
+                    _ => "(whole board)".to_string(),
+                },
             };
             let closed_note = if closed > 0 {
                 format!(", {closed} closed")
@@ -2252,6 +2413,21 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
             );
             println!("  recommended parallel width: {width}");
             print_claim_context(&claim_context);
+            for (id, missing) in &incomplete {
+                println!("  {id}: missing for claim: {}", missing.join(", "));
+            }
+            if !parked.is_empty() {
+                println!("  parked ({}):", parked.len());
+                for t in parked {
+                    println!(
+                        "    {}{} ({}) {}",
+                        t.id,
+                        comment_marker(&comments, &t.id),
+                        t.status,
+                        t.title
+                    );
+                }
+            }
             if blocked.is_empty() {
                 println!("  blocked (0): (none)");
             } else {
@@ -2292,7 +2468,7 @@ pub fn rollup(repo: &Path, fmt: Format, output: OutputOverrides, args: &RollupAr
 /// Graphviz (dependencies solid, related links dashed) for visualization.
 pub fn graph(repo: &Path, fmt: Format, output: OutputOverrides, args: &GraphArgs) -> Result<()> {
     let store = Store::open(repo)?;
-    let all = store.load_all()?;
+    let all = store.dispatch_board(None)?;
     let predicate = resolve_filter(repo, args.where_.as_deref(), args.view.as_deref())?;
     let selected: BTreeSet<&str> = all
         .iter()
@@ -2324,6 +2500,11 @@ pub fn graph(repo: &Path, fmt: Format, output: OutputOverrides, args: &GraphArgs
                 .map(move |r| (t.id.as_str(), r.as_str()))
         })
         .collect();
+    let links: Vec<_> = all
+        .iter()
+        .filter(|t| selected.contains(t.id.as_str()))
+        .flat_map(|t| t.work.links.iter().map(move |l| (&t.id, l)))
+        .collect();
     let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let (comment_mode, query) = comment_policy(&store, output, CommentContext::Collection, "tkt/");
     if args.dot && comment_mode == CommentMode::Full {
@@ -2350,6 +2531,17 @@ pub fn graph(repo: &Path, fmt: Format, output: OutputOverrides, args: &GraphArgs
         for (from, to) in &related_edges {
             println!("  {from:?} -> {to:?} [style=dashed];");
         }
+        for (from, link) in &links {
+            let mut to = link.target.clone();
+            if let Some(pin) = &link.revision {
+                to.push('@');
+                to.push_str(pin);
+            }
+            println!(
+                "  {from:?} -> {to:?} [style=dotted,label={:?}];",
+                link.relation
+            );
+        }
         println!("}}");
         return Ok(());
     }
@@ -2371,6 +2563,7 @@ pub fn graph(repo: &Path, fmt: Format, output: OutputOverrides, args: &GraphArgs
                 "schema_version": 1,
                 "nodes": nodes_json,
                 "edges": edges_json,
+                "links": links.iter().map(|(from,l)| json!({"from":from,"relation":l.relation,"target":l.target,"revision":l.revision})).collect::<Vec<_>>(),
                 "related_edges": related_edges
                     .iter()
                     .map(|(from, to)| json!({ "from": from, "to": to }))
@@ -2389,6 +2582,14 @@ pub fn graph(repo: &Path, fmt: Format, output: OutputOverrides, args: &GraphArgs
             }
             for (from, to) in &related_edges {
                 println!("  {from} ~ {to} (related)");
+            }
+            for (from, l) in links {
+                println!(
+                    "  {from} {} {} ({})",
+                    l.relation,
+                    l.target,
+                    l.revision.as_deref().unwrap_or("live")
+                );
             }
             for id in &ids {
                 if !comment_marker(&comments, id).is_empty() {
@@ -2449,7 +2650,8 @@ pub fn path(repo: &Path, fmt: Format, output: OutputOverrides, args: &PathArgs) 
 pub fn status(repo: &Path, fmt: Format, output: OutputOverrides, args: &StatusArgs) -> Result<()> {
     let store = Store::open(repo)?;
     if !args.all_branches {
-        let (tickets, warnings) = store.load_all_lenient()?;
+        let (mut tickets, warnings) = store.load_all_lenient()?;
+        store.overlay_leases(&mut tickets)?;
         let ids: Vec<String> = tickets.iter().map(|t| t.id.clone()).collect();
         let (comment_mode, query) =
             comment_policy(&store, output, CommentContext::Collection, &args.prefix);
@@ -2751,9 +2953,14 @@ pub fn lint(repo: &Path, fmt: Format) -> Result<()> {
 }
 
 /// `ready` — the dependency-satisfied, priority-ordered queue.
-pub fn ready(repo: &Path, fmt: Format, output: OutputOverrides) -> Result<()> {
+pub fn ready(
+    repo: &Path,
+    fmt: Format,
+    output: OutputOverrides,
+    args: &crate::cli::ReadyArgs,
+) -> Result<()> {
     let store = Store::open(repo)?;
-    let tickets = store.load_all()?;
+    let tickets = store.dispatch_board(args.backlog.as_deref())?;
     let ready = schedule::ready(&tickets)?;
     let ids: Vec<String> = ready.iter().map(|t| t.id.clone()).collect();
     let (comment_mode, query) = comment_policy(&store, output, CommentContext::Collection, "tkt/");
@@ -2806,7 +3013,11 @@ pub fn ready(repo: &Path, fmt: Format, output: OutputOverrides) -> Result<()> {
 /// lets cheaply-overlapping tickets share a batch).
 pub fn tracks(repo: &Path, fmt: Format, output: OutputOverrides, args: &TracksArgs) -> Result<()> {
     let store = Store::open(repo)?;
-    let tickets = apply_mode_override(store.load_all()?, args.assume_shared, args.strict);
+    let tickets = apply_mode_override(
+        store.dispatch_board(args.backlog.as_deref())?,
+        args.assume_shared,
+        args.strict,
+    );
     let max_overlap = parse_overlap_budget(&args.max_overlap)?;
     let weights = store.config.scope_weights();
     let related_weight =
@@ -2931,7 +3142,11 @@ fn batch_overlap_cost(batches: &[Vec<&Ticket>], overlap: schedule::Overlap<'_>) 
 /// `lanes` — plan worker queues that sequence conflicting work instead of dropping it.
 pub fn lanes(repo: &Path, fmt: Format, output: OutputOverrides, args: &LanesArgs) -> Result<()> {
     let store = Store::open(repo)?;
-    let tickets = apply_mode_override(store.load_all()?, args.assume_shared, args.strict);
+    let tickets = apply_mode_override(
+        store.dispatch_board(args.backlog.as_deref())?,
+        args.assume_shared,
+        args.strict,
+    );
     let max_overlap = parse_overlap_budget(&args.max_overlap)?;
     let weights = store.config.scope_weights();
     let related_weight =
@@ -3119,7 +3334,11 @@ fn resolve_related_weight(configured: i64, cli: Option<i64>) -> Result<i64> {
 /// `next` — scored recommendation(s); `--parallel N` returns N disjoint picks.
 pub fn next(repo: &Path, fmt: Format, output: OutputOverrides, args: &NextArgs) -> Result<()> {
     let store = Store::open(repo)?;
-    let tickets = apply_mode_override(store.load_all()?, args.assume_shared, args.strict);
+    let tickets = apply_mode_override(
+        store.dispatch_board(args.backlog.as_deref())?,
+        args.assume_shared,
+        args.strict,
+    );
     // `--allow-overlap` is the unbounded alias; otherwise parse the per-pair budget.
     let max_overlap = if args.allow_overlap {
         i64::MAX
@@ -3306,7 +3525,12 @@ pub fn migrate(repo: &Path, fmt: Format, args: &MigrateArgs) -> Result<()> {
                 .iter()
                 .find(|(old, _)| ticket.status.eq_ignore_ascii_case(old))
             {
+                store.check_owner(&ticket)?;
                 ticket.set_status(new, &registry)?;
+                store.config.graph.validate_ticket(&ticket)?;
+                if ticket.is_terminal() {
+                    ticket.clear_lease();
+                }
                 upserts.push((ticket.id.clone(), ticket.render()));
                 remapped.push(ticket.id.clone());
             }
@@ -3316,6 +3540,9 @@ pub fn migrate(repo: &Path, fmt: Format, args: &MigrateArgs) -> Result<()> {
         if !dry_run && !upserts.is_empty() {
             let plan = plan_upserts(&upserts);
             store.commit(&plan)?;
+            for id in &remapped {
+                store.sync_lease(&store.load(id)?)?;
+            }
         }
     }
     let report = migrate_core::migrate(&store, dry_run)?;
@@ -3414,7 +3641,8 @@ pub fn guard(repo: &Path, fmt: Format, args: &GuardArgs) -> Result<()> {
 
     // Collision detection needs siblings' real in-flight status, which in the
     // branch-per-ticket flow lives on each ticket's own branch — overlay the tips.
-    let (all, _) = store.load_all_cross_branch(&args.prefix)?;
+    let (mut all, _) = store.load_all_cross_branch(&args.prefix)?;
+    store.overlay_leases(&mut all)?;
     let target_id = resolve_ticket(args, &all)?;
     // The target's declared scopes are the agent's current declaration: read the
     // working tree (evaluate() self-skips the target in `all`, so a stale copy
@@ -3505,7 +3733,13 @@ pub fn guard(repo: &Path, fmt: Format, args: &GuardArgs) -> Result<()> {
     } else {
         config.guard.gate_collisions
     };
-    let severity = report.severity(gate_collisions, args.ignore_transitive);
+    let coverage_failure =
+        (args.require_coverage || config.guard.require_coverage) && !uncovered.is_empty();
+    let severity = if coverage_failure {
+        guard::Severity::Conflict
+    } else {
+        report.severity(gate_collisions, args.ignore_transitive)
+    };
 
     // --explain: attribute each affected scope to the changed files that hit its path
     // globs; `unattributed` are changed files no scope glob covers. Crate-graph and
@@ -3535,6 +3769,8 @@ pub fn guard(repo: &Path, fmt: Format, args: &GuardArgs) -> Result<()> {
                     json!(severity == guard::Severity::Conflict),
                 );
                 map.insert("warnings".to_string(), json!(warnings));
+                map.insert("uncovered".into(), json!(uncovered));
+                map.insert("coverage_failure".into(), json!(coverage_failure));
                 map.insert(
                     "transitive_only".to_string(),
                     json!(report.transitive_only()),
@@ -3567,7 +3803,9 @@ pub fn guard(repo: &Path, fmt: Format, args: &GuardArgs) -> Result<()> {
     if severity == guard::Severity::Conflict {
         // Name the actionable signal: a scope escape (the common Conflict) vs a gated
         // overlap (only under --strict / gate_collisions).
-        let reason = if report.under_declared.is_empty() {
+        let reason = if coverage_failure {
+            "contains paths with no scope mapping".to_string()
+        } else if report.under_declared.is_empty() {
             "collides with an open ticket".to_string()
         } else {
             format!("escapes ticket `{}`'s declared scopes", report.ticket)
@@ -4183,6 +4421,7 @@ fn print_claim(
             "id": outcome.id,
             "assignee": outcome.assignee,
             "lease_expires_at": outcome.lease_expires_at,
+            "lease_id":outcome.lease_id,
             "stolen": outcome.stolen,
             "renewed": outcome.renewed,
             "default_shared_scopes_added": outcome.default_shared_scopes_added,
@@ -4219,6 +4458,9 @@ fn print_claim(
 /// `release` — drop a claim and return the ticket to the ready pool.
 pub fn release(repo: &Path, fmt: Format, args: &ReleaseArgs) -> Result<()> {
     let store = Store::open(repo)?;
+    if let Some(id) = &args.if_lease {
+        store.expect_lease(&store.load(&args.id)?, Some(id))?;
+    }
     let released = claim_core::release(&store, &args.id, args.agent.as_deref(), args.force)?;
     if released {
         let _ = store.emit_event("release", &args.id, args.agent.as_deref(), Value::Null);
@@ -4242,12 +4484,13 @@ pub fn release(repo: &Path, fmt: Format, args: &ReleaseArgs) -> Result<()> {
 /// `--all-branches`, also surfaces claims recorded on `<prefix>*` branch tips.
 pub fn claims(repo: &Path, fmt: Format, output: OutputOverrides, args: &ClaimsArgs) -> Result<()> {
     let store = Store::open(repo)?;
-    let (tickets, warnings) = if args.all_branches {
+    let (mut tickets, warnings) = if args.all_branches {
         store.load_all_cross_branch(&args.prefix)?
     } else {
         store.load_all_lenient()?
     };
     let now = now_epoch();
+    store.overlay_leases(&mut tickets)?;
     let claimed: Vec<&Ticket> = tickets.iter().filter(|t| t.assignee.is_some()).collect();
     let ids: Vec<String> = claimed.iter().map(|t| t.id.clone()).collect();
     let (comment_mode, query) =
@@ -4320,7 +4563,8 @@ pub fn claims(repo: &Path, fmt: Format, output: OutputOverrides, args: &ClaimsAr
 pub fn reconcile(repo: &Path, fmt: Format, args: &ReconcileArgs) -> Result<()> {
     let store = Store::open(repo)?;
     ensure_git_repo(repo)?;
-    let (tickets, _warnings) = store.load_all_lenient()?;
+    let (mut tickets, _warnings) = store.load_all_lenient()?;
+    store.overlay_leases(&mut tickets)?;
     let ticket_ids: BTreeSet<&str> = tickets.iter().map(|t| t.id.as_str()).collect();
 
     let pattern = format!("refs/heads/{}*", args.prefix);
@@ -4379,6 +4623,32 @@ pub fn reconcile(repo: &Path, fmt: Format, args: &ReconcileArgs) -> Result<()> {
             }));
         }
     }
+    if let Some(since) = &args.since {
+        let base = store.resolve_pin(since)?;
+        let history = store.history()?;
+        let recorded: BTreeSet<_> = history
+            .values()
+            .filter_map(|(_, run)| run.result.as_ref())
+            .flat_map(|result| result.revisions.iter())
+            .collect();
+        let exclude = format!(":(exclude,literal){}", store.config.tickets_dir);
+        for revision in git_lines(
+            repo,
+            &[
+                "log",
+                "--no-merges",
+                "--format=%H",
+                &format!("{base}..HEAD"),
+                "--",
+                ".",
+                &exclude,
+            ],
+        )? {
+            if !recorded.contains(&revision) {
+                findings.push(json!({"id":revision,"issue":"unlinked-commit","revision":revision,"detail":"no execution receipt cites this non-ticket commit"}));
+            }
+        }
+    }
     findings.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let ok = findings.is_empty();
 
@@ -4423,6 +4693,16 @@ pub fn delete(repo: &Path, fmt: Format, args: &DeleteArgs) -> Result<()> {
     if !path.exists() {
         return Err(Error::NotFound(args.id.clone()));
     }
+    let ticket = store.load(&args.id)?;
+    store.check_owner(&ticket)?;
+    if ticket.assignee.is_some() {
+        return Err(Error::Conflict("release the claim before deleting".into()));
+    }
+    if store.execution_dir(&args.id).exists() {
+        return Err(Error::Conflict(
+            "ticket has execution history; close instead of deleting".into(),
+        ));
+    }
     // One journaled plan: ticket file + comments dir together (no half-delete).
     // Inbound deps/related are left dangling by design (lint reports them).
     let mut plan = MutationPlan::default();
@@ -4440,6 +4720,7 @@ pub fn delete(repo: &Path, fmt: Format, args: &DeleteArgs) -> Result<()> {
             .push(PendingMutation::DeletePath { path: acks });
     }
     store.commit(&plan)?;
+    store.forget_lease(&args.id)?;
     match fmt {
         Format::Json => print_json(&json!({ "schema_version": 1, "id": args.id, "deleted": true })),
         Format::Human => {
@@ -4458,13 +4739,24 @@ pub fn rename(repo: &Path, fmt: Format, args: &RenameArgs) -> Result<()> {
         return Err(Error::Invalid("old and new ids are the same".into()));
     }
     let mut ticket = store.load(&args.old)?; // NotFound if missing
+    store.check_owner(&ticket)?;
+    if ticket.assignee.is_some() {
+        return Err(Error::Conflict("release the claim before renaming".into()));
+    }
     if store.path_for(&args.new).exists() {
         return Err(Error::Conflict(format!(
             "ticket `{}` already exists",
             args.new
         )));
     }
+    if ticket.work.backlog.is_some() && ticket.work.rank_seed.is_none() {
+        let mut work = ticket.work.clone();
+        work.rank_seed = Some(ticket.id.clone());
+        ticket.set_work(work)?;
+    }
     ticket.set_id(&args.new)?;
+    store.check_owner(&ticket)?;
+    store.config.graph.validate_ticket(&ticket)?;
     let self_watch = ticket.watch.clone();
     for w in &self_watch {
         if w.of.as_ticket() == Some(args.old.as_str()) {
@@ -4493,6 +4785,22 @@ pub fn rename(repo: &Path, fmt: Format, args: &RenameArgs) -> Result<()> {
             t.add_related(&args.new)?;
             changed = true;
         }
+        let mut work = t.work.clone();
+        for l in &mut work.links {
+            if l.target == args.old
+                && l.revision.is_none()
+                && store
+                    .config
+                    .graph
+                    .relations
+                    .get(&l.relation)
+                    .is_some_and(|r| r.target == ticketsplease_core::work::Target::Ticket)
+            {
+                l.target.clone_from(&args.new);
+                changed = true;
+            }
+        }
+        t.set_work(work)?;
         let old_watch = t.watch.clone();
         for w in &old_watch {
             if w.of.as_ticket() == Some(args.old.as_str()) {
@@ -4502,6 +4810,8 @@ pub fn rename(repo: &Path, fmt: Format, args: &RenameArgs) -> Result<()> {
             }
         }
         if changed {
+            store.check_owner(&t)?;
+            store.config.graph.validate_ticket(&t)?;
             upserts.push((t.id.clone(), t.render()));
             repointed.push(t.id.clone());
         }
@@ -4532,6 +4842,13 @@ pub fn rename(repo: &Path, fmt: Format, args: &RenameArgs) -> Result<()> {
             to: store.comments_dir(&args.new),
         });
     }
+    let runs = store.execution_dir(&args.old);
+    if runs.exists() {
+        plan.mutations.push(PendingMutation::RenameDir {
+            from: runs,
+            to: store.execution_dir(&args.new),
+        });
+    }
     let old_acks = store.acks_dir(&args.old);
     if old_acks.exists() {
         plan.mutations.push(PendingMutation::RenameDir {
@@ -4545,6 +4862,7 @@ pub fn rename(repo: &Path, fmt: Format, args: &RenameArgs) -> Result<()> {
     });
 
     store.commit(&plan)?;
+    store.forget_lease(&args.old)?;
 
     match fmt {
         Format::Json => print_json(&json!({
@@ -4855,8 +5173,11 @@ guard <branch> — diffs the branch against a base, maps changed files to scopes
            fails (exit 6) if the branch touches undeclared scopes. Declared-area
            overlaps are reported as non-failing warnings unless explicitly gated.
 
-claim/release/claims — a git-ref lock + frontmatter lease let many agents claim
-           tickets race-free. `claims` shows who holds what.
+claim/release/claims — a shared lease coordinates worktrees of one clone, not
+           separate clones. Use --if-lease on completion to reject stale callbacks.
+rank     — move a ticket within a named backlog; pass --backlog on dispatch.
+refs / impact — trace incoming references or changed sources, not approvals.
+execution — start, finish and list portable attempts independently of ticket status.
 
 watches + ack — a ticket may declare frontmatter `watch` entries (`on`/`of`/`reason`).
            When a matching event fires, `claim`/`show` list it under needs review
@@ -4864,7 +5185,7 @@ watches + ack — a ticket may declare frontmatter `watch` entries (`on`/`of`/`r
            Unrelated to `tkt watch <id> --until` (poll until a status).
 
 Exit codes: 0 ok · 3 invalid · 4 not-found · 5 cycle · 6 conflict · 7 timeout.
-JSON: every command supports --format json with schema_version: 1.
+JSON: every command supports --format json (schema_version 1; guard uses 2).
 
 The bundled Claude skill (installed by `tkt init`) has the full workflow guide.";
 
@@ -4952,7 +5273,7 @@ fn git_ref_exists(repo: &Path, git_ref: &str) -> bool {
 }
 
 fn ticket_summary(ticket: &Ticket) -> Value {
-    json!({
+    let mut row = json!({
         "id": ticket.id,
         "title": ticket.title,
         "status": ticket.status.as_str(),
@@ -4966,7 +5287,9 @@ fn ticket_summary(ticket: &Ticket) -> Value {
         "watch": ticket.watch.iter().map(|w| json!({
             "on": w.on, "of": w.of, "reason": w.reason,
         })).collect::<Vec<_>>(),
-    })
+    });
+    crate::work::annotate(&mut row, ticket);
+    row
 }
 
 fn auto_claim_frontier<'t>(
@@ -5077,6 +5400,8 @@ fn ticket_json(ticket: &Ticket) -> Value {
         "tags": ticket.tags,
         "assignee": ticket.assignee,
         "lease_expires_at": ticket.lease_expires_at,
+        "lease_id": ticket.lease_id,
+        "body": ticket.body(),
         "closed_reason": ticket.closed_reason.map(|r| r.as_str()),
         "closed_note": ticket.closed_note,
         "watch": ticket.watch.iter().map(|w| json!({

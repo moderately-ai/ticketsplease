@@ -469,11 +469,11 @@ pub fn merge_base(repo: &Path, base: &str, branch: &str) -> Result<String> {
 }
 
 /// Run `git diff --name-only <range...>` and return the sorted, deduped changed paths.
-fn diff_names(repo: &Path, range: &[&str]) -> Result<Vec<String>> {
+pub(crate) fn diff_names(repo: &Path, range: &[&str]) -> Result<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["diff", "--name-only"])
+        .args(["diff", "--name-only", "-z"])
         .args(range)
         .output()
         .map_err(|e| Error::Invalid(format!("failed to run git: {e}")))?;
@@ -485,8 +485,9 @@ fn diff_names(repo: &Path, range: &[&str]) -> Result<Vec<String>> {
             stderr.trim()
         )));
     }
-    let mut changed_files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
+    let mut changed_files: Vec<String> = std::str::from_utf8(&output.stdout)
+        .map_err(|_| Error::Invalid("guard cannot attribute a non-UTF-8 path".into()))?
+        .split('\0')
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();

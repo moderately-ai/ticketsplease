@@ -604,6 +604,7 @@ mod tests {
             body: format!("body for {}\n", title),
             template: None,
             watch: None,
+            work: Default::default(),
         }
     }
 
