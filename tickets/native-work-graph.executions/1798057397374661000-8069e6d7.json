@@ -9,6 +9,22 @@
     "model": null,
     "harness": "pi"
   },
-  "finished_at": null,
-  "result": null
+  "finished_at": 1798057683,
+  "result": {
+    "outcome": "succeeded",
+    "summary": "Clean v0.19.0 candidate passed workspace checks and a fresh board rehearsal.",
+    "decisions": [
+      "Keep local coordination separate from portable ticket history. Git fetch is not a distributed lock."
+    ],
+    "evidence": [
+      "294 nextest tests; cargo fmt, clippy, doc tests and deny passed",
+      "End-to-end: two product outcomes, ranked implementation, exclusive claim, proof, receipt and commit reconciliation",
+      "Four priority-based boards: lint, ready, tracks --width and next --parallel 4 matched 0.18.0"
+    ],
+    "follow_ups": [],
+    "revisions": [
+      "0808abad66f6f9071d54c8a609b7951eac3ead34"
+    ],
+    "usage": {}
+  }
 }
